@@ -37,9 +37,10 @@ and the predictive vector is $\eta^{(x_{1:\ell})}=\eta^{(\varnothing)}T^{(x_{1:\
 \item There are $N$ factors. Factor $n$ has latent space $\bm{\mathcal S}_n=\mathbb R^{d_n}$, sub-token alphabet $\Z_n$,
 operators $T_n^{(z)}$ for $z\in\Z_n$, net operator $T_n=\sum_{z\in\Z_n}T_n^{(z)}$ with $T_n\one_n=\one_n$, and initial
 state $\eta_n^{(\varnothing)}$. Then $\one=\bigotimes_n\one_n$ and $\eta^{(\varnothing)}=\bigotimes_n\eta_n^{(\varnothing)}$.
-\item $\dagger$\,\emph{Tokens and sub-tokens.} Each token $x\in\X$ is identified with its tuple of sub-tokens
-$z^{(1:N)}=(z^{(1)},\dots,z^{(N)})\in\Z=\bigtimes_n\Z_n$, so $|\X|=\prod_n|\Z_n|$ ($=432$ in the experiments).
-The paper writes the sub-tokens as $x^{(n)}$ (Section~2.3) or $z^{(n)}$ (Eq.~33), and the factor-$n$ operator
+\item $\dagger$\,\emph{Tokens and sub-tokens.} Each factor emits one sub-token per step, and the observed token is
+their concatenation, $x=z^{(1)}z^{(2)}\cdots z^{(N)}$ with $z^{(n)}\in\Z_n$. Equivalently, $x$ is identified with the
+tuple $z^{(1:N)}\in\Z=\bigtimes_n\Z_n$, so $|\X|=\prod_n|\Z_n|$. In the experiments $|\Z_n|=3,3,3,4,4$ and
+$|\X|=432$. The model sees only the token index, never the sub-tokens. The paper writes the sub-tokens as $x^{(n)}$ (Section~2.3) or $z^{(n)}$ (Eq.~33), and the factor-$n$ operator
 as $T_n^{(x)}$ (Eqs.~4, 12) or $T_n^{(z^{(n)})}$ (Eq.~33). We use $T_n^{(x)}:=T_n^{(z^{(n)})}$, where $z^{(n)}$
 is the $n$-th sub-token of~$x$.
 \item $\dagger$\,\emph{Noiseless operator.} The paper uses $T^{(x)}$ both for the noiseless product operator of
@@ -88,7 +89,7 @@ corrupted. The blur enters only the emission probability
 For the process \eqref{eq:code}, the observer's predictive state after any context $x_{1:\ell}$ is the product state
 $\bigotimes_n\eta_n^{(x_{1:\ell})}$, with each $\eta_n^{(x_{1:\ell})}$ given by Eq.~(12), for all $\eps\in[0,1]$.
 Hence $\C=0$ after every context: the factored representation $\eta^{(x_{1:\ell})}_{\mathrm{FWH}}$ of Eq.~(13) is
-lossless and attains the Bayes-optimal loss, and the joint and factored predictions coincide.
+lossless and attains the Bayes-optimal loss, and the joint belief coincides with both factored beliefs defined below.
 \end{proposition}
 \begin{proof}
 The initial states $\eta_n^{(\varnothing)}$ are known, and each update in \eqref{eq:code} is a deterministic function
@@ -96,18 +97,46 @@ of $\eta_n$ and the observed token. The observer therefore knows $(\eta_1,\dots,
 The law of the future depends on the context only through this tuple, i.e.\ through $\bigotimes_n\eta_n$.
 \end{proof}
 
-\paragraph{$\dagger$\,Two factored beliefs under Eq.~(33).} For $\eps>0$ the paper's phrase ``the factored
-representation'' can mean two different product states, which coincide at $\eps=0$:
+\paragraph{$\dagger$\,What ``factored'' refers to in the paper.} Let J denote the joint belief, i.e.\ the true
+predictive vector $\eta^{(x_{1:\ell})}$. The paper uses ``factored representation'' for three different things:
 \begin{itemize}
-\item the \emph{projection} of the true predictive vector onto the product-state manifold, $\bigotimes_n\eta_n^{(x_{1:\ell})}$
-with $\eta_n$ the reduced states of the Eq.~(33) predictive vector, Eqs.~(14)--(15). It depends on $\eps$ and
-is the closest product state in relative entropy;
-\item the \emph{local} belief obtained by applying Eq.~(12) to each observed token, as the code does. It does not
-depend on $\eps$ (only its emission probability does, through \eqref{eq:code}) and ignores the possibility of
+\item[F1] \emph{Local belief}: $\bigotimes_n\eta_n$, with each $\eta_n$ updated by Eq.~(12) using the observed
+token. This is how Appendix~A.4 builds the factored representation. It does not depend on $\eps$ and ignores
 corruption.
+\item[F2] \emph{Projected belief}: $\bigotimes_n\eta_n$, with $\eta_n$ the reduced states of J, Eqs.~(14)--(15).
+This is the closest product state to J in relative entropy, and it depends on $\eps$. Fig.~1b, Section~4.3
+(``projecting onto the factored representation'') and Appendix~C.4 (``the projection down to the factored
+representation'') describe this one.
+\item[F3] \emph{Storage format}: the direct-sum embedding $\eta_{\mathrm{FWH}}$ of Eq.~(13), in
+$\sum_n(d_n-1)$ dimensions. It can hold a product state (F1 or F2), but not the non-product J. The paper's
+dimension counts (N95, CEV) measure this.
 \end{itemize}
-Under \eqref{eq:code} these coincide with each other and with the joint belief. Under \eqref{eq:paper} all three
-differ for $0<\eps<1$ (see \texttt{kl\_compare.py} for their mutual relative entropies).
+At $\eps=0$, J, F1 and F2 are the same vector, so the paper never has to choose between them. For $0<\eps<1$
+under Eq.~(33) they differ, and the paper does not say which one it means.
+
+The cost of holding F1 or F2 instead of J is the expected excess cross-entropy of their next-token predictions.
+For F1 the prediction is $(1-\eps)\prod_n\eta_nT_n^{(x)}\one_n+\eps/|\X|$, i.e.\ the channel applied at the output.
+\begin{itemize}
+\item \emph{Code}, \eqref{eq:code}: J $=$ F1 $=$ F2 exactly at every $\eps$ (Proposition~1). All three make the
+same predictions and reach the same, Bayes-optimal loss. Holding the joint belief brings no predictive gain, so
+these data cannot exhibit a trade-off between factoring and predictive fidelity.
+\item \emph{Paper}, \eqref{eq:paper}: J is optimal, F2 is close to it, and F1 is far from it. Excess loss over J
+(nats per token, positions 1--7, from \texttt{kl\_compare.py}):
+\end{itemize}
+\begin{center}
+\begin{tabular}{cccc}
+\toprule
+$\eps$ & F2 (projected) & F1 (local) & uniform prediction\\
+\midrule
+0.1 & $1.3\times10^{-4}$ & $7.5\times10^{-3}$ & $9.3\times10^{-2}$\\
+0.2 & $1.9\times10^{-4}$ & $1.5\times10^{-2}$ & $5.3\times10^{-2}$\\
+0.5 & $1.0\times10^{-4}$ & $1.7\times10^{-2}$ & $7.0\times10^{-3}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+For $\eps\gtrsim0.4$, F1 predicts worse than the uniform distribution. A dimension count near $\sum_n(d_n-1)$
+establishes F3. It shows the belief is a product state only if the cross-factor directions of J, which carry
+little variance, are shown to be absent.
 
 \paragraph{Two-token check.} Let $Q_0(x_1,x_2)=\eta^{(\varnothing)}\Tnl{x_1}\Tnl{x_2}\one$ be the noiseless
 distribution. For the paper's factors its one-token marginals are uniform, $Q_0(x)=1/|\X|$, so
