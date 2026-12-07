@@ -12,7 +12,7 @@ Everything else in the repository is the original code. Nothing outside this fol
 
 | File | What it is |
 |---|---|
-| `discrepancy.pdf` (source: `discrepancy.tex`) | Four-page note, written in the paper's notation. It shows that the published code's noisy channel is not the paper's Eq. 33. In the code the corrupted token also drives the factors, so the exact belief stays a product state (joint = factored) at every ε. |
+| `discrepancy.pdf` (source: `discrepancy.tex`) | A small, rough note showing that the published code's noisy channel is _not_ the paper's Eq. 33. In the code, the corrupted token also drives the factors, so the exact belief stays a product state (joint = factored) at every ε. In other words, the authors' code in this repo implements the ε-independent update from Appendix A.4 but the paper seems to talk about the ε-dependent noisy update. I plan to make the explanation more pedagogical in the near future.|
 | `discussion_2026-12-03_to_12-07.pdf` | Record of the discussion that shaped the later analyses. It covers which "factored" belief to compare against (ε-dependent projection vs ε-independent local update), plain KL comparisons, and what N95 can and cannot show. |
 | `DECISION_RULE.md` | Decision rule written for the earlier `partition.py` analysis, with its known faults listed. It is kept for the record. Later analyses (`belief_match.py`, `kl_compare.py`) replace it. |
 
