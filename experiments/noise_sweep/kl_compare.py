@@ -1,8 +1,10 @@
-"""Plain KL comparison of the model's prediction with four reference beliefs (Eq. 33 data).
+"""Plain KL comparison of the model's prediction with five reference beliefs (Eq. 33 data).
 
 References, all compared as next-token distributions on the noisy tokens the model sees:
   joint      exact Bayesian belief under Eq. 33 (the optimum; depends on eps)
   proj       product of the joint belief's per-factor marginals (a projection onto product states; depends on eps)
+  adf        filter that re-factorizes after every token: Eq. 33 update of the product belief, then its marginals
+             (depends on eps; unlike proj, correlations dropped at one step are lost for all later updates)
   naive      eps-independent factored belief: each factor updated with its own sub-token of the observed token,
              using the noise-free operators, as if no token were ever corrupted (the repo's update rule).
              Its prediction is passed through the channel: (1 - eps) * product prediction + eps / V.
@@ -34,7 +36,8 @@ def references(th, x, eps):
         st = th.step_factor(st, th.decode(x[:, l]))
         naive.append(blur(th.product_out(st)))
     pn = torch.stack(naive, 1)
-    return {"joint": pj, "proj": pf, "naive": pn / pn.sum(-1, keepdim=True), "uniform": torch.full_like(pj, 1 / A.NV)}
+    return {"joint": pj, "proj": pf, "adf": th.adf(x, eps), "naive": pn / pn.sum(-1, keepdim=True),
+            "uniform": torch.full_like(pj, 1 / A.NV)}
 
 
 def kl(p, q):
@@ -47,8 +50,8 @@ def part1(th, n=20000):
         gen = torch.Generator(device=DEV).manual_seed(3)
         R = references(th, th.sample("eq33", n, 7, eps, gen), eps)
         assert all(torch.isfinite(v).all() for v in R.values())
-        out[str(eps)] = {f"kl_joint_{k}": kl(R["joint"], R[k]) for k in ("proj", "naive", "uniform")}
-        print(f"eps={eps:<5} KL(joint||proj)={out[str(eps)]['kl_joint_proj']:.2e}  KL(joint||naive)={out[str(eps)]['kl_joint_naive']:.2e}  "
+        out[str(eps)] = {f"kl_joint_{k}": kl(R["joint"], R[k]) for k in ("proj", "adf", "naive", "uniform")}
+        print(f"eps={eps:<5} KL(joint||proj)={out[str(eps)]['kl_joint_proj']:.2e}  KL(joint||adf)={out[str(eps)]['kl_joint_adf']:.2e}  KL(joint||naive)={out[str(eps)]['kl_joint_naive']:.2e}  "
               f"KL(joint||uniform)={out[str(eps)]['kl_joint_uniform']:.2e}", flush=True)
     return out
 
@@ -77,7 +80,7 @@ def part2(th, n=20000, steps=(2000, 5000, 9999)):
                 pm = pred(run, s)
                 row.update({f"{who}_{k}": kl(pm, R[k]) for k in R})
             out[e][str(s)] = row
-            print(f"eps={e} step={s:5d}  KL(model||·): joint={row['model_joint']:.2e} proj={row['model_proj']:.2e} "
+            print(f"eps={e} step={s:5d}  KL(model||·): joint={row['model_joint']:.2e} proj={row['model_proj']:.2e} adf={row['model_adf']:.2e} "
                   f"naive={row['model_naive']:.2e} uniform={row['model_uniform']:.2e} | noise net: uniform={row['noise_net_uniform']:.2e}", flush=True)
     return out
 

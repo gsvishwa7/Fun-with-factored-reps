@@ -6,6 +6,7 @@ and the channel (1-eps) p + eps/V is invertible for eps < 1, so nothing about th
 
 References (exact, from the noisy tokens each model actually saw):
   eq33 data: joint = exact Bayesian filter of Eq. 33; factored = product of that posterior's marginals (paper Eq. 14-15)
+             (Theory.adf gives a third: the filter that re-factorizes after every token)
   repo data: the published process; its exact Bayesian belief IS the factored one, so joint == factored
 Averages exclude the BOS position (as the paper does), where every predictor is uniform.
 """
@@ -136,6 +137,26 @@ class Theory:
                 pf.append(blur(self.product_out(self.marginals(joint))))
         norm = lambda l: (lambda p: p / p.sum(-1, keepdim=True))(torch.stack(l, 1))
         return norm(pj), norm(pf)
+
+    def adf(self, x, eps):
+        """Next-token distributions [B, L, V] of the assumed-density filter (eq33 data): after every token the Eq. 33
+        update is applied to the product of the per-factor beliefs, and the result is replaced by the product of its
+        marginals before the next token. Unlike `factored` in `references` (the exact posterior's marginals at each
+        position), the correlations dropped at one step are lost for all later updates. Same as `adf` in
+        fit_candidates.py."""
+        b, L = x.shape
+        blur = lambda p: (1 - eps) * p.clamp_min(0) + eps / NV
+        onej = self.kron([o[None] for o in self.one])[0]
+        st = [i.expand(b, -1) for i in self.init]
+        out = []
+        for l in range(L):
+            ids = self.decode(x[:, l])
+            p = self.kron(st)
+            p = (1 - eps) * self.apply(p, [self.T[n][ids[n]] for n in range(5)]) + (eps / NV) * self.apply(p, self.net)
+            st = self.marginals(p / (p @ onej)[:, None])
+            out.append(blur(self.product_out(st)))
+        p = torch.stack(out, 1)
+        return p / p.sum(-1, keepdim=True)
 
 
 def kl(p, q):
