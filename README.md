@@ -1,6 +1,9 @@
 # Factored World Hypothesis - Reproducibility
 
-This repository contains code to reproduce the experiments from the paper.
+This repository contains code to reproduce the experiments from the paper https://arxiv.org/abs/2602.02385.
+
+##
+I have left the authors' README (this  one) unaltered. See the [noise_sweep](experiments/noise_sweep/) folder for stuff I am working on. Everything else is the authors' work.
 
 ## Setup
 
