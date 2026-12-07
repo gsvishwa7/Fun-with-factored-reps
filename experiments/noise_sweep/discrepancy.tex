@@ -1,0 +1,156 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs,bm}
+\usepackage[hidelinks]{hyperref}
+\newtheorem{proposition}{Proposition}
+\newcommand{\eps}{\varepsilon}
+\newcommand{\X}{\mathcal X}
+\newcommand{\Z}{\mathcal Z}
+\let\oldeta\eta
+\renewcommand{\eta}{\bm{\oldeta}}
+\newcommand{\one}{\mathbf 1}
+\newcommand{\Tnl}[1]{T_{\otimes}^{(#1)}}
+\newcommand{\Tint}[1]{T_{\mathrm{int}}^{(#1)}}
+\newcommand{\D}{\mathrm{D}}
+\newcommand{\bigtimes}{\mathop{\raisebox{-0.3ex}{\Large$\times$}}\nolimits}
+\newcommand{\C}{\mathrm{C}}
+
+\title{Noisy-channel discrepancy between the paper (Eq.~33)\\ and the published \texttt{factored-reps} code}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\paragraph{Scope.} This note compares Section~4.3 and Appendix~C.4, Eq.~(33), of arXiv:2602.02385v1 (``the paper'')
+with the code's \texttt{Factored\allowbreak Generative\allowbreak Process} at commit \texttt{1dd7a8e}, for independent
+factors. The public repository has a single commit, so whether this code produced the paper's figures cannot be
+determined from it. Equation numbers in parentheses without a label, e.g.\ (12), refer to the paper.
+
+\paragraph{Notation.} We follow the paper (Sections~2.1--2.3, Appendices~A.1--A.5) and depart from it only where
+it is ambiguous; each departure is marked with~$\dagger$.
+\begin{itemize}
+\item A GHMM is $\bm{\mathcal M}=(\X,\bm{\mathcal S},\eta^{(\varnothing)},(T^{(x)})_{x\in\X})$, with row vector
+$\eta^{(\varnothing)}$, net transition operator $T=\sum_{x\in\X}T^{(x)}$, right eigenvector $\one=T\one$, and
+$\eta^{(\varnothing)}\one=1$. Sequence probabilities are $Q(x_{1:\ell})=\eta^{(\varnothing)}T^{(x_1)}\cdots T^{(x_\ell)}\one$, Eq.~(8),
+and the predictive vector is $\eta^{(x_{1:\ell})}=\eta^{(\varnothing)}T^{(x_{1:\ell})}/\eta^{(\varnothing)}T^{(x_{1:\ell})}\one$, Eq.~(3).
+\item There are $N$ factors. Factor $n$ has latent space $\bm{\mathcal S}_n=\mathbb R^{d_n}$, sub-token alphabet $\Z_n$,
+operators $T_n^{(z)}$ for $z\in\Z_n$, net operator $T_n=\sum_{z\in\Z_n}T_n^{(z)}$ with $T_n\one_n=\one_n$, and initial
+state $\eta_n^{(\varnothing)}$. Then $\one=\bigotimes_n\one_n$ and $\eta^{(\varnothing)}=\bigotimes_n\eta_n^{(\varnothing)}$.
+\item $\dagger$\,\emph{Tokens and sub-tokens.} Each token $x\in\X$ is identified with its tuple of sub-tokens
+$z^{(1:N)}=(z^{(1)},\dots,z^{(N)})\in\Z=\bigtimes_n\Z_n$, so $|\X|=\prod_n|\Z_n|$ ($=432$ in the experiments).
+The paper writes the sub-tokens as $x^{(n)}$ (Section~2.3) or $z^{(n)}$ (Eq.~33), and the factor-$n$ operator
+as $T_n^{(x)}$ (Eqs.~4, 12) or $T_n^{(z^{(n)})}$ (Eq.~33). We use $T_n^{(x)}:=T_n^{(z^{(n)})}$, where $z^{(n)}$
+is the $n$-th sub-token of~$x$.
+\item $\dagger$\,\emph{Noiseless operator.} The paper uses $T^{(x)}$ both for the noiseless product operator of
+Eq.~(4) and for the noisy operator of Eq.~(33). We write the noiseless one as
+\[
+\Tnl{x}:=\bigotimes_{n=1}^{N}T_n^{(x)},\qquad \sum_{x\in\X}\Tnl{x}=\bigotimes_{n=1}^{N}T_n ,
+\]
+and keep $T^{(x)}$ for the operator that generates the observed tokens.
+\item Product states are $\eta=\bigotimes_n\eta_n$; $\eta_n$ is the reduced state of factor $n$, Eq.~(15);
+$\D[\cdot\|\cdot]$ is the relative entropy and $\C[\eta]=\D[\eta\|\bigotimes_n\eta_n]$ the total correlation, Eq.~(16).
+\end{itemize}
+
+\paragraph{$\dagger$\,Noise level.} Throughout, $\eps$ is the probability that the emitted token is replaced by a
+token drawn uniformly from all of $\X$ (possibly itself). This is \texttt{noise\_epsilon} in the code and the $\eps$
+of every run and number in this repository. Eq.~(33) as printed instead replaces it, with probability $\eps_{33}$,
+by one of the \emph{other} $|\X|-1$ tokens. The two describe the same channel, with
+$\eps=\eps_{33}\,|\X|/(|\X|-1)$, a $0.2\%$ difference at $|\X|=432$.
+
+\paragraph{Paper (Eq.~33): only the observation is corrupted.}
+The factors emit a clean token and evolve with it; the observer sees a corrupted copy. In our convention for
+$\eps$, Eq.~(33) reads
+\begin{equation}\label{eq:paper}
+T^{(x)}=(1-\eps)\,\Tnl{x}+\eps\,\Tint{x},\qquad \Tint{x}=\frac{1}{|\X|}\bigotimes_{n=1}^{N}T_n ,
+\end{equation}
+which is the paper's form $T^{(x)}=\eps\,T_{\mathrm{int}}+(1-\eps)\bigotimes_nT_n^{(x)}$ (Section~4.3) with the
+interaction term written out. ($\dagger$\,The paper's $T_{\mathrm{int}}$ carries no token label. With
+$\eps_{33}$ it does depend on $x$: $\Tint{x}=\bigl(\bigotimes_nT_n-\Tnl{x}\bigr)/(|\X|-1)$.) The predictive vector
+is updated as in Eq.~(3), $\eta^{(wx)}=\eta^{(w)}T^{(x)}/\eta^{(w)}T^{(x)}\one$. Because $T^{(x)}$ mixes two
+product-preserving maps, this update in general takes product states off the product-state manifold: for
+$0<\eps<1$, generically $\C[\eta^{(x_{1:\ell})}]>0$.
+
+\paragraph{Code: the corrupted token also drives the factors.}
+The code keeps one state per factor, samples the next token from a blurred distribution, and then updates every
+factor with that sampled (possibly corrupted) token using the noiseless operators:
+\begin{equation}\label{eq:code}
+Q(x\mid\eta_1,\dots,\eta_N)=(1-\eps)\prod_{n=1}^{N}\eta_nT_n^{(x)}\one_n+\frac{\eps}{|\X|},
+\qquad
+\eta_n\ \overset{x}{\mapsto}\ \frac{\eta_nT_n^{(x)}}{\eta_nT_n^{(x)}\one_n}.
+\end{equation}
+The update is exactly the paper's local update, Eq.~(12), applied to the observed token whether or not it was
+corrupted. The blur enters only the emission probability
+(line~186 of
+\texttt{factored\_generative\_\allowbreak process.py}).
+
+\begin{proposition}
+For the process \eqref{eq:code}, the observer's predictive state after any context $x_{1:\ell}$ is the product state
+$\bigotimes_n\eta_n^{(x_{1:\ell})}$, with each $\eta_n^{(x_{1:\ell})}$ given by Eq.~(12), for all $\eps\in[0,1]$.
+Hence $\C=0$ after every context: the factored representation $\eta^{(x_{1:\ell})}_{\mathrm{FWH}}$ of Eq.~(13) is
+lossless and attains the Bayes-optimal loss, and the joint and factored predictions coincide.
+\end{proposition}
+\begin{proof}
+The initial states $\eta_n^{(\varnothing)}$ are known, and each update in \eqref{eq:code} is a deterministic function
+of $\eta_n$ and the observed token. The observer therefore knows $(\eta_1,\dots,\eta_N)$ exactly after any context.
+The law of the future depends on the context only through this tuple, i.e.\ through $\bigotimes_n\eta_n$.
+\end{proof}
+
+\paragraph{$\dagger$\,Two factored beliefs under Eq.~(33).} For $\eps>0$ the paper's phrase ``the factored
+representation'' can mean two different product states, which coincide at $\eps=0$:
+\begin{itemize}
+\item the \emph{projection} of the true predictive vector onto the product-state manifold, $\bigotimes_n\eta_n^{(x_{1:\ell})}$
+with $\eta_n$ the reduced states of the Eq.~(33) predictive vector, Eqs.~(14)--(15). It depends on $\eps$ and
+is the closest product state in relative entropy;
+\item the \emph{local} belief obtained by applying Eq.~(12) to each observed token, as the code does. It does not
+depend on $\eps$ (only its emission probability does, through \eqref{eq:code}) and ignores the possibility of
+corruption.
+\end{itemize}
+Under \eqref{eq:code} these coincide with each other and with the joint belief. Under \eqref{eq:paper} all three
+differ for $0<\eps<1$ (see \texttt{kl\_compare.py} for their mutual relative entropies).
+
+\paragraph{Two-token check.} Let $Q_0(x_1,x_2)=\eta^{(\varnothing)}\Tnl{x_1}\Tnl{x_2}\one$ be the noiseless
+distribution. For the paper's factors its one-token marginals are uniform, $Q_0(x)=1/|\X|$, so
+\begin{align}
+Q_{\text{Eq.\,33}}(x_1,x_2)&=(1-\eps)^{2}\,Q_0(x_1,x_2)+\frac{1-(1-\eps)^2}{|\X|^2},\label{eq:p2}\\
+Q_{\text{code}}(x_1,x_2)&=(1-\eps)\,Q_0(x_1,x_2)+\frac{\eps}{|\X|^2}.\label{eq:c2}
+\end{align}
+Under Eq.~(33) both tokens must survive the channel for their correlation to be visible; in the code only the
+second must. The two laws agree at $\eps\in\{0,1\}$ and differ for $0<\eps<1$ whenever $Q_0\neq 1/|\X|^2$.
+For a single Mess3 factor ($N=1$, $|\X|=3$) with parameters $(x,\alpha)=(0.15,0.6)$, process M1 of the paper's
+Table~2 ($\dagger$\,the Mess3 parameter $x$ is not a token), $Q_0(x_1=x_2)=0.392=\tfrac13+\delta$ with
+$\delta\approx0.0587$, and
+\[
+Q_{\text{Eq.\,33}}(x_1=x_2)=\tfrac13+(1-\eps)^2\delta,\qquad
+Q_{\text{code}}(x_1=x_2)=\tfrac13+(1-\eps)\,\delta .
+\]
+The Mess3 columns of the table come from the two noise implementations in the repository:
+\texttt{HiddenMarkovModel}, which applies the channel of \eqref{eq:paper}, and
+\texttt{FactoredGenerativeProcess}, which follows \eqref{eq:code}. The last two columns are for all five factors
+($|\X|=432$).
+
+\begin{center}
+\begin{tabular}{ccccc}
+\toprule
+& \multicolumn{2}{c}{one Mess3: $Q(x_1=x_2)$} & \multicolumn{2}{c}{five factors, two tokens}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+$\eps$ & Eq.~33 & code & $\D[Q_{\text{code}}\|Q_{\text{Eq.\,33}}]$ (nats) & $\max|Q_{\text{code}}/Q_{\text{Eq.\,33}}-1|$\\
+\midrule
+0   & 0.3920 & 0.3920 & 0 & 0\\
+0.2 & 0.3709 & 0.3803 & $2.29\times10^{-3}$ & 0.197\\
+0.5 & 0.3480 & 0.3627 & $5.42\times10^{-3}$ & 0.334\\
+0.8 & 0.3357 & 0.3451 & $2.32\times10^{-3}$ & 0.297\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Consequence.} Under \eqref{eq:paper} the factored representation is lossy for $0<\eps<1$, which is the
+trade-off described in Section~4.3. Under \eqref{eq:code} no such trade-off exists: $\C=0$ after every context, so the
+factored representation is lossless at every $\eps$, and growth in effective dimension on data from \eqref{eq:code}
+cannot be caused by a need to represent correlations between factors. This concerns which belief is held, not how
+it is stored: a product state can still be held in the joint (tensor-product) representation or in the factored
+representation of Eq.~(13), so \eqref{eq:code} leaves the paper's geometric question open. In the released noise
+analysis the ``joint'' reference is the tensor product of the per-factor states of \eqref{eq:code}, which is the
+correct joint reference for that data.
+
+\end{document}

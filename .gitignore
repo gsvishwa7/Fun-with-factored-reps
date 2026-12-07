@@ -1,0 +1,14 @@
+# Large training artifacts (model checkpoints, Hydra outputs)
+experiments/noise_sweep/runs/
+experiments/training/outputs/
+
+# Python and packaging byproducts
+__pycache__/
+*.egg-info/
+
+# LaTeX build files
+*.aux
+*.fdb_latexmk
+*.fls
+*.out
+*.synctex.gz
