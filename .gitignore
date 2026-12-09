@@ -12,3 +12,4 @@ __pycache__/
 *.fls
 *.out
 *.synctex.gz
+.venv/
