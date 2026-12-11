@@ -1,0 +1,349 @@
+"""Belief geometry over training for runs of the noise sweep, from their saved weight checkpoints: the analogue of
+bsg's pca_geometry figure and GIF (Shai et al. 2026, Figs. 2, 3, 12 and 14; App. E-H).
+
+    python geometry.py RUN [RUN ...]             # compute (GPU) and draw, e.g. runs/eq33_250k/eps_0.5
+    python geometry.py RUN --plot-only           # redraw from RUN/geometry.npz
+    python geometry.py RUN --steps 0 2000 9999   # only these checkpoints (a quick test)
+
+At every checkpoint, on the residual stream after the last block and before the final LayerNorm (blocks.3.hook_resid_post,
+the paper's L3.resid.post), at positions 1-7 (the BOS position dropped, App. E-F):
+  spectrum  eigenvalues of the activation covariance on the evaluation set: CEV(k) and n95 (App. F)
+  probe     one affine least-squares map from the activations to all five factor beliefs at once (App. G.4), fit on 80% of
+            the sequences; held-out R^2 per factor, and held-out predictions for drawing (Fig. 2a)
+  vary-one  App. H.1.1, with the settings of the paper's code (figure_generation/orthogonality/vary_one_functions.py):
+            per factor, 10 configurations x 200 sequences in which only that factor's clean sub-token sequence varies
+            (the other factors' sub-token sequences are fixed within a configuration); BOS dropped; activations
+            mean-centred per position within each configuration; one PCA of the pooled rows. n95 pooled, n95 within a
+            configuration (median over configurations), and the top 2 PCs as the factor's subspace. R^2: affine map from
+            the evaluation-set activations projected onto those 2 PCs to the factor's belief, held out (Fig. 14d).
+The evaluation set is 8192 sequences of 7 tokens from the run's own process (eq33: Eq. 33 at the run's eps; repo: the
+published channel), sampled once with a fixed seed. Factor beliefs: the exact posterior's marginals (eq33) or the
+per-factor beliefs (repo, where they are exact). Theory curves: PCA of the same rows of the exact beliefs, with the factor
+marginals concatenated ("factored", direct sum) and the exact joint belief ("joint", tensor product). For eq33 at eps > 0
+these are the eps-dependent beliefs, not the eps-independent ones behind the paper's dashed lines.
+
+Outputs in RUN: geometry.npz (everything computed), geometry.png (last checkpoint), geometry.gif (a frame per checkpoint).
+"""
+
+import argparse
+import os
+import re
+
+import numpy as np
+import torch
+
+import analyze as A
+
+DEV = "cuda"
+LAYER = "blocks.3.hook_resid_post"
+N_EVAL, L = 8192, 7
+N_CONF, N_REP = 10, 200
+N_PLOT = 3000
+RIDGE = 1e-8
+COLORS = ["#2c0594", "#8b0aa5", "#db5c68", "#f48849", "#f0c929"]
+THEORY = "#d1495b"
+OUT_NPZ, OUT_PNG, OUT_GIF = "geometry.npz", "geometry.png", "geometry.gif"
+
+
+# ------------------------------------------------------------------------------------------------------------ compute
+def run_info(run):
+    txt = open(os.path.join(run, ".hydra", "config.yaml"), encoding="utf-8").read()
+    eps = float(re.search(r"noise_epsilon:\s*([-+0-9.eE]+)", txt).group(1))
+    return eps, ("eq33" if "build_eq33_process_from_spec" in txt else "repo")
+
+
+def beliefs(th, data, x, eps):
+    """Factor beliefs [n, L, 15] (the five 3-vectors concatenated) and joint beliefs [n, L, 243] after 1..L tokens."""
+    n = len(x)
+    onej = th.kron([o[None] for o in th.one])[0]
+    st = [i.expand(n, -1) for i in th.init]
+    J = th.kron(st)
+    fac, jnt = [], []
+    for l in range(x.shape[1]):
+        ids = th.decode(x[:, l])
+        if data == "repo":
+            st = th.step_factor(st, ids)
+            m, J = st, th.kron(st)
+        else:
+            new = th.eq33_update(J, th.ops(ids), eps)
+            J = new / (new @ onej)[:, None]
+            m = th.marginals(J)
+        fac.append(torch.cat(m, 1))
+        jnt.append(J)
+    return torch.stack(fac, 1), torch.stack(jnt, 1)
+
+
+def sample_factor(th, n, b, length, gen):
+    """Clean sub-token sequences [b, length] of factor n alone."""
+    st, out = th.init[n].expand(b, -1), []
+    for _ in range(length):
+        z = torch.multinomial((st @ th.out[n]).clamp_min(0), 1, generator=gen)[:, 0]
+        s = torch.einsum("bi,bij->bj", st, th.T[n][z])
+        st = s / (s @ th.one[n])[:, None]
+        out.append(z)
+    return torch.stack(out, 1)
+
+
+def vary_one_inputs(th, f):
+    """Tokens [N_CONF, N_REP, L] in which only factor f's clean sub-token sequence varies within a configuration."""
+    xs = []
+    for c in range(N_CONF):
+        gen = torch.Generator(device=DEV).manual_seed(10_000 + 100 * f + c)
+        subs = [sample_factor(th, n, N_REP, L, gen) if n == f else sample_factor(th, n, 1, L, gen).expand(N_REP, -1)
+                for n in range(5)]
+        x = subs[0]
+        for n in range(1, 5):
+            x = x * A.V_SIZES[n] + subs[n]
+        xs.append(x)
+    return torch.stack(xs)
+
+
+def activations(model, x):
+    """Residual stream [n, L, d] after 1..L tokens (BOS position dropped)."""
+    inp = torch.cat([torch.full((len(x), 1), A.NV, device=DEV), x], 1)
+    out = []
+    with torch.no_grad():
+        for c in inp.split(4096):
+            _, cache = model.run_with_cache(c, names_filter=LAYER)
+            out.append(cache[LAYER][:, 1:].double())
+    return torch.cat(out)
+
+
+def eig(X, centred=False):
+    """Eigenvalues (descending) and eigenvectors of the covariance of the rows of X."""
+    if not centred:
+        X = X - X.mean(0)
+    ev, V = torch.linalg.eigh(X.T @ X / len(X))
+    return ev.flip(0).clamp_min(0), V.flip(1)
+
+
+def n95(ev):
+    ev = torch.as_tensor(ev)
+    return int((ev.cumsum(0) / ev.sum() < 0.95).sum()) + 1
+
+
+def fit_affine(X, Y):
+    mx, my = X.mean(0), Y.mean(0)
+    Xc = X - mx
+    G = Xc.T @ Xc
+    W = torch.linalg.solve(G + RIDGE * G.diagonal().mean() * torch.eye(len(G), device=G.device, dtype=G.dtype), Xc.T @ (Y - my))
+    return W, my - mx @ W
+
+
+def r2(Y, Yh):
+    return float(1 - ((Y - Yh) ** 2).sum() / ((Y - Y.mean(0)) ** 2).sum())
+
+
+def vary_centre(a):
+    """Mean-centre [N_CONF, N_REP, L, k] per position within each configuration."""
+    return a - a.mean(1, keepdim=True)
+
+
+def compute(run, steps=None):
+    eps, data = run_info(run)
+    th = A.Theory(DEV)
+    model = A.build_model(DEV)
+    ck = os.path.join(run, "checkpoints")
+    all_steps = sorted(int(s) for s in os.listdir(ck) if s.isdigit())
+    steps = all_steps if steps is None else [s for s in all_steps if s in steps]
+
+    gen = torch.Generator(device=DEV).manual_seed(2026)
+    x = th.sample(data, N_EVAL, L, eps, gen)
+    F, J = beliefs(th, data, x, eps)
+    perm = torch.randperm(N_EVAL, generator=gen, device=DEV)
+    tr, te = perm[: int(0.8 * N_EVAL)], perm[int(0.8 * N_EVAL):]
+    Ftr, Fte = F[tr].flatten(0, 1), F[te].flatten(0, 1)
+    plot = torch.randperm(len(Fte), generator=gen, device=DEV)[:N_PLOT]
+    th_fac, _ = eig(F.flatten(0, 1))
+    th_joint, _ = eig(J.flatten(0, 1))
+
+    xv = [vary_one_inputs(th, f) for f in range(5)]
+    tv_fac, tv_joint = [], []
+    for f in range(5):
+        Fv, Jv = beliefs(th, data, xv[f].flatten(0, 1), eps)
+        tv_fac.append(n95(eig(vary_centre(Fv.reshape(N_CONF, N_REP, L, -1)).flatten(0, 2), True)[0]))
+        tv_joint.append(n95(eig(vary_centre(Jv.reshape(N_CONF, N_REP, L, -1)).flatten(0, 2), True)[0]))
+
+    keys = ("eig", "probe_r2", "probe_pred", "vary_n95", "vary_within", "vary_r2", "vary_pred")
+    res = {k: [] for k in keys}
+    for s in steps:
+        model.load_state_dict(torch.load(os.path.join(ck, str(s), "model.pt"), map_location=DEV, weights_only=True))
+        a = activations(model, x)
+        ev, _ = eig(a.flatten(0, 1))
+        atr, ate = a[tr].flatten(0, 1), a[te].flatten(0, 1)
+        W, b = fit_affine(atr, Ftr)
+        pred = ate @ W + b
+        res["eig"].append(ev.cpu().numpy())
+        res["probe_r2"].append([r2(Fte[:, 3 * f:3 * f + 3], pred[:, 3 * f:3 * f + 3]) for f in range(5)])
+        res["probe_pred"].append(pred[plot].cpu().numpy().astype(np.float16))
+        vn, vw, vr, vp = [], [], [], []
+        for f in range(5):
+            av = vary_centre(activations(model, xv[f].flatten(0, 1)).reshape(N_CONF, N_REP, L, -1))
+            evv, V = eig(av.flatten(0, 2), True)
+            vn.append(n95(evv))
+            vw.append(float(np.median([n95(eig(av[c].flatten(0, 1), True)[0]) for c in range(N_CONF)])))
+            P2 = V[:, :2]
+            W2, b2 = fit_affine(atr @ P2, Ftr[:, 3 * f:3 * f + 3])
+            p2 = ate @ P2 @ W2 + b2
+            vr.append(r2(Fte[:, 3 * f:3 * f + 3], p2))
+            vp.append(p2[plot].cpu().numpy().astype(np.float16))
+        res["vary_n95"].append(vn), res["vary_within"].append(vw), res["vary_r2"].append(vr), res["vary_pred"].append(vp)
+        print(f"{run} step {s:6d}: n95={n95(ev):3d}  probe R2 " + " ".join(f"{v:.3f}" for v in res["probe_r2"][-1])
+              + "  vary-one n95 " + " ".join(map(str, vn)) + "  vary-one R2 " + " ".join(f"{v:.2f}" for v in vr), flush=True)
+
+    out = {k: np.asarray(v) for k, v in res.items()}
+    out.update(steps=np.asarray(steps), eps=eps, data=data, true_plot=Fte[plot].cpu().numpy(),
+               theory_factored=th_fac.cpu().numpy(), theory_joint=th_joint.cpu().numpy(),
+               theory_vary_factored_n95=np.asarray(tv_fac), theory_vary_joint_n95=np.asarray(tv_joint))
+    np.savez_compressed(os.path.join(run, OUT_NPZ), **out)
+    return out
+
+
+# --------------------------------------------------------------------------------------------------------------- draw
+def xy(b, f):
+    """2D drawing coordinates of factor beliefs b [..., 3]: Mess3 in its simplex, Bloch Walk as the disc (a, b) / 3."""
+    b = np.asarray(b, dtype=np.float64)
+    if f < 3:
+        return np.stack([b[..., 1] + 0.5 * b[..., 2], np.sqrt(3) / 2 * b[..., 2]], -1)
+    return b[..., 1:3]
+
+
+def cev(ev):
+    ev = np.clip(np.asarray(ev, dtype=np.float64), 0, None)
+    return np.concatenate([[0], np.cumsum(ev) / ev.sum()])
+
+
+def draw(d, run, i, fig=None, label=None):
+    """One frame: checkpoint index i (everything up to it on the training-step axes)."""
+    import matplotlib.pyplot as plt
+    from matplotlib import cm, colors as mcolors
+
+    steps = d["steps"]
+    S = len(steps)
+    xs = np.where(steps == 0, 0.5, steps).astype(float)
+    if fig is None:
+        fig = plt.figure(figsize=(17, 10))
+    fig.clf()
+    gs = fig.add_gridspec(5, 6, width_ratios=[0.25, 1, 1, 1, 0.12, 4.2], hspace=0.35, wspace=0.08, left=0.02, right=0.98, top=0.9, bottom=0.07)
+    true = d["true_plot"]
+    for f in range(5):
+        t = xy(true[:, 3 * f:3 * f + 3], f)
+        lo, hi = t.min(0), t.max(0)
+        pad = 0.15 * (hi - lo)
+        fig.add_subplot(gs[f, 0]).axis("off")
+        fig.axes[-1].text(0.5, 0.5, f"$F_{f}$", fontsize=14, ha="center", va="center")
+        for col, (pts, note) in enumerate((
+                (t, None),
+                (xy(d["probe_pred"][i][:, 3 * f:3 * f + 3], f), f"held-out R² {d['probe_r2'][i][f]:.3f}"),
+                (xy(d["vary_pred"][i][f], f), f"R² {d['vary_r2'][i][f]:.3f}, vary-one n95 {int(d['vary_n95'][i][f])}"))):
+            ax = fig.add_subplot(gs[f, col + 1])
+            ax.scatter(pts[:, 0], pts[:, 1], s=0.4, c=COLORS[f], alpha=0.6, linewidths=0, rasterized=True)
+            ax.set_xlim(lo[0] - pad[0], hi[0] + pad[0]), ax.set_ylim(lo[1] - pad[1], hi[1] + pad[1])
+            ax.set_aspect("equal"), ax.axis("off")
+            if note:
+                ax.text(0.5, -0.06, note, transform=ax.transAxes, ha="center", va="top", fontsize=8, color="0.35")
+            if f == 0:
+                ax.set_title(("Theory", f"Activations\n(step {steps[i]:,})", "2 vary-one PCs\n(App. H.1.1)")[col], fontsize=11)
+
+    right = gs[:, 5].subgridspec(3, 2, height_ratios=[1.15, 1, 1], hspace=0.55, wspace=0.3)
+    norm = mcolors.LogNorm(vmin=max(xs.min(), 0.5), vmax=xs.max())
+    cmap = cm.viridis_r
+    # (b) CEV
+    ax = fig.add_subplot(right[0, :])
+    for j in range(i + 1):
+        c = cev(d["eig"][j])
+        ax.plot(np.arange(len(c)), c, color=cmap(norm(xs[j])), lw=2.4 if j == i else 0.9, zorder=3 if j == i else 2)
+    for name, ev in (("Factored", d["theory_factored"]), ("Joint", d["theory_joint"])):
+        c = cev(ev)
+        ax.plot(np.arange(len(c)), c, "--", color=THEORY, lw=1.4)
+        k = n95(torch.as_tensor(ev))
+        at = k + 1.5 if name == "Factored" else 46
+        ax.text(at, c[min(int(at), len(c) - 1)] - 0.09, f"{name} ({k})", color=THEORY, fontsize=9)
+    ax.set_xlim(0, 64), ax.set_ylim(0, 1.02)
+    ax.set_xlabel("Dimension"), ax.set_ylabel("Cumulative variance")
+    ax.set_title("(b) CEV of the residual stream (after the last block)", loc="left", fontsize=11)
+    sm = cm.ScalarMappable(norm=norm, cmap=cmap)
+    cax = ax.inset_axes([0.55, 0.12, 0.42, 0.05])
+    fig.colorbar(sm, cax=cax, orientation="horizontal")
+    cax.set_title("Training step", fontsize=8)
+    cax.tick_params(labelsize=7)
+    # (c) n95 over training
+    ax = fig.add_subplot(right[1, :])
+    n = [n95(torch.as_tensor(e)) for e in d["eig"]]
+    ax.plot(xs, n, color="0.85", lw=1)
+    ax.plot(xs[: i + 1], n[: i + 1], "-o", color="#1d4e89", ms=3, lw=1.6)
+    ax.plot(xs[i], n[i], "o", color="#1d4e89", ms=8)
+    for name, ev in (("Factored", d["theory_factored"]), ("Joint", d["theory_joint"])):
+        k = n95(torch.as_tensor(ev))
+        ax.axhline(k, ls="--", color=THEORY, lw=1.2)
+        ax.text(xs.min(), k + 2, f"{name} ({k})", color=THEORY, fontsize=9)
+    ax.set_xscale("log"), ax.set_ylim(0, max(max(n), n95(torch.as_tensor(d["theory_joint"]))) * 1.12)
+    ax.set_xlabel("Training step"), ax.set_ylabel("Dimensions for 95%")
+    ax.set_title(f"(c) effective dimension over training: n95 = {n[i]}", loc="left", fontsize=11)
+    # (d) vary-one n95, (e) vary-one R2
+    for col, (key, title) in enumerate((("vary_n95", "(d) vary-one n95 per factor"), ("vary_r2", "(e) vary-one R² per factor (2 PCs)"))):
+        ax = fig.add_subplot(right[2, col])
+        for f in range(5):
+            y = d[key][:, f]
+            ax.plot(xs, y, color=COLORS[f], lw=0.6, alpha=0.25)
+            ax.plot(xs[: i + 1], y[: i + 1], "-o", color=COLORS[f], ms=2.5, lw=1.4, label=f"$F_{f}$")
+            if key == "vary_n95":
+                ax.plot(xs[: i + 1], d["vary_within"][: i + 1, f], "--", color=COLORS[f], lw=1)
+        if key == "vary_n95":
+            ax.set_yscale("log"), ax.set_yticks([1, 2, 5, 10, 20, 50, 100], ["1", "2", "5", "10", "20", "50", "100"])
+            ax.axhline(np.median(d["theory_vary_factored_n95"]), ls="--", color=THEORY, lw=1.1)
+            ax.text(xs.max(), np.median(d["theory_vary_factored_n95"]) * 1.12, "theory (factor beliefs)", color=THEORY,
+                    fontsize=7, ha="right")
+            ax.plot([], [], "k-", lw=1.2, label="pooled"), ax.plot([], [], "k--", lw=1, label="within one (median)")
+            ax.set_ylabel("Dimensions for 95%"), ax.set_ylim(1.5, 150)
+        else:
+            ax.set_ylim(-0.02, 1.02), ax.set_ylabel("R² from 2 PCs")
+        ax.legend(fontsize=6.5, ncol=3 if key == "vary_n95" else 1, loc="lower left" if key == "vary_n95" else "upper left",
+                  frameon=False, columnspacing=0.8, handlelength=1.6)
+        ax.set_xscale("log"), ax.set_xlabel("Training step")
+        ax.set_title(title, loc="left", fontsize=11)
+    fig.suptitle(f"{label or run}: {d['data']} data, eps = {float(d['eps']):g}", fontsize=13)
+    return fig
+
+
+def render(run, label=None, gif=True):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from PIL import Image
+
+    z = np.load(os.path.join(run, OUT_NPZ))
+    d = {k: z[k] for k in z.files}
+    fig = draw(d, run, len(d["steps"]) - 1, label=label)
+    fig.savefig(os.path.join(run, OUT_PNG), dpi=110)
+    if gif:
+        frames = []
+        for i in range(len(d["steps"])):
+            draw(d, run, i, fig=fig, label=label)
+            fig.set_dpi(72)
+            fig.canvas.draw()
+            frames.append(Image.fromarray(np.asarray(fig.canvas.buffer_rgba())[..., :3]).quantize(colors=192, method=Image.Quantize.MEDIANCUT))
+        durations = [160] * (len(frames) - 1) + [2500]
+        frames[0].save(os.path.join(run, OUT_GIF), save_all=True, append_images=frames[1:], duration=durations, loop=0, optimize=True)
+    plt.close(fig)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("runs", nargs="+")
+    ap.add_argument("--steps", nargs="+", type=int)
+    ap.add_argument("--plot-only", action="store_true")
+    ap.add_argument("--no-gif", action="store_true")
+    args = ap.parse_args()
+    for run in args.runs:
+        run = os.path.abspath(run)
+        if not args.plot_only:
+            compute(run, args.steps)
+        parts = run.replace(os.sep, "/").split("/")
+        label = "/".join(parts[parts.index("runs") + 1:] if "runs" in parts else parts[-2:])
+        render(run, label=label, gif=not args.no_gif)
+        print(f"wrote {os.path.join(run, OUT_PNG)}" + ("" if args.no_gif else f" and {OUT_GIF}"), flush=True)
+
+
+if __name__ == "__main__":
+    main()
