@@ -59,7 +59,7 @@ if __name__ == "__main__":
     res = {}
     for eps in EPS:
         gen = torch.Generator(device=D).manual_seed(2024)
-        blur = lambda p: (1 - eps) * p.clamp_min(0) + eps / A.NV
+        blur = lambda p: A.blur(p, eps)
         nz = lambda p: p / p.sum(-1, keepdim=True)
         acc, mn = {}, 1.0
         for _ in range(n_total // CH):
@@ -69,14 +69,10 @@ if __name__ == "__main__":
             rows = {k: [] for k in ("belief_tc", "belief_info", "belief_td", "out_gap", "out_info", "out_local")}
             for l in range(LEN):
                 ids = th.decode(x[:, l])
-                Tk = [th.T[n][ids[n]] for n in range(5)]
-                new = (1 - eps) * th.apply(joint, Tk) + (eps / A.NV) * th.apply(joint, th.net)
+                Tk = th.ops(ids)
+                new = th.eq33_update(joint, Tk, eps)
                 joint = new / (new @ onej)[:, None]
-                up = []
-                for k in range(5):
-                    t = (1 - eps) * torch.einsum("bi,bij->bj", loc[k], Tk[k]) + (eps / A.V_SIZES[k]) * (loc[k] @ th.net[k])
-                    up.append(t / (t @ th.one[k])[:, None])
-                loc = up
+                loc = th.local_update(loc, Tk, eps)
                 ms = th.marginals(joint)
                 rj = blocks(joint, cb)
                 ej = torch.linalg.eigvalsh(rj)

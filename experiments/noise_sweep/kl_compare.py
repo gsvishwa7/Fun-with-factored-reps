@@ -7,7 +7,7 @@ References, all compared as next-token distributions on the noisy tokens the mod
              (depends on eps; unlike proj, correlations dropped at one step are lost for all later updates)
   naive      eps-independent factored belief: each factor updated with its own sub-token of the observed token,
              using the noise-free operators, as if no token were ever corrupted (the repo's update rule).
-             Its prediction is passed through the channel: (1 - eps) * product prediction + eps / V.
+             Its prediction is passed through the Eq. 33 channel (analyze.channel).
   uniform    1 / V for every token
 
 Part 1 (no network): how far each reference is from the joint optimum, across eps.
@@ -28,13 +28,12 @@ DEV = "cuda"
 def references(th, x, eps):
     """joint, proj, naive next-token predictions [B, L, V] after each observed token."""
     b, L = x.shape
-    blur = lambda p: (1 - eps) * p.clamp_min(0) + eps / A.NV
     pj, pf = th.references("eq33", x, eps)
     st = [i.expand(b, -1) for i in th.init]
     naive = []
     for l in range(L):
         st = th.step_factor(st, th.decode(x[:, l]))
-        naive.append(blur(th.product_out(st)))
+        naive.append(A.blur(th.product_out(st), eps))
     pn = torch.stack(naive, 1)
     return {"joint": pj, "proj": pf, "adf": th.adf(x, eps), "naive": pn / pn.sum(-1, keepdim=True),
             "uniform": torch.full_like(pj, 1 / A.NV)}

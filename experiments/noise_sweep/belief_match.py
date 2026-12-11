@@ -2,8 +2,8 @@
 
 Only the CONTENT of the belief is measured, not how it is stored. The belief is read from the model's next-token
 distribution, with no probe: the clean next-token distribution is A b, with A = kron of the five per-factor
-state->subtoken maps (each rank 3, so A is injective on the 243-dim joint state space), and the channel
-p = (1-eps) A b + eps/V is invertible for eps < 1. Two beliefs are equal iff their predictions are equal, so
+state->subtoken maps (each rank 3, so A is injective on the 243-dim joint state space), and the Eq. 33 channel
+p = keep A b + spread (analyze.channel) is invertible for keep != 0. Two beliefs are equal iff their predictions are equal, so
 comparing predictions compares belief states.
 
 Why raw KL / cosine cannot decide it: the factored and joint predictions differ by KL ~1e-4 nats at eps=0.5 and
@@ -43,16 +43,19 @@ SUBSETS = [(k,) for k in range(5)] + list(itertools.combinations(range(5), 2))
 
 def subtoken_preds(p, eps):
     """Per-factor clean sub-token predictions implied by a noisy prediction p [..., 432]."""
+    keep, _ = A.channel(eps)
     t = p.reshape(*p.shape[:-1], *SHAPE)
     nd = t.dim()
-    return [(t.sum([nd - 5 + j for j in range(5) if j != k]) - eps / SHAPE[k]) / (1 - eps) for k in range(5)]
+    # each factor's observed sub-token marginal is keep * clean + (1 - keep) / V_k
+    return [(t.sum([nd - 5 + j for j in range(5) if j != k]) - (1 - keep) / SHAPE[k]) / keep for k in range(5)]
 
 
 def product_pred(qs, eps):
+    keep, spread = A.channel(eps)
     out = None
     for q in qs:
         out = q if out is None else torch.einsum("...i,...j->...ij", out, q).flatten(-2)
-    return (1 - eps) * out + eps / A.NV
+    return keep * out + spread
 
 
 class Refs:

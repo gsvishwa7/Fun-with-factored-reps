@@ -18,7 +18,6 @@ import fit_position as F
 
 def candidates(th, x, eps):
     b, L = x.shape
-    blur = lambda p: (1 - eps) * p.clamp_min(0) + eps / A.NV
     onej = th.kron([o[None] for o in th.one])[0]
     joint = th.kron([i.expand(b, -1) for i in th.init])
     adf = [i.expand(b, -1) for i in th.init]
@@ -27,21 +26,16 @@ def candidates(th, x, eps):
     out = {k: [] for k in ("joint", "marginals", "adf", "local", "local-naive")}
     for l in range(L):
         ids = th.decode(x[:, l])
-        Tk = [th.T[n][ids[n]] for n in range(5)]
-        new = (1 - eps) * th.apply(joint, Tk) + (eps / A.NV) * th.apply(joint, th.net)
+        Tk = th.ops(ids)
+        new = th.eq33_update(joint, Tk, eps)
         joint = new / (new @ onej)[:, None]
-        p = th.kron(adf)
-        p = (1 - eps) * th.apply(p, Tk) + (eps / A.NV) * th.apply(p, th.net)
+        p = th.eq33_update(th.kron(adf), Tk, eps)
         adf = th.marginals(p / (p @ onej)[:, None])
-        up = []
-        for n in range(5):
-            t = (1 - eps) * torch.einsum("bi,bij->bj", local[n], Tk[n]) + (eps / A.V_SIZES[n]) * (local[n] @ th.net[n])
-            up.append(t / (t @ th.one[n])[:, None])
-        local = up
+        local = th.local_update(local, Tk, eps)
         naive = th.step_factor(naive, ids)
         for k, v in (("joint", th.joint_out(joint)), ("marginals", th.product_out(th.marginals(joint))), ("adf", th.product_out(adf)),
                      ("local", th.product_out(local)), ("local-naive", th.product_out(naive))):
-            q = blur(v)
+            q = A.blur(v, eps)
             out[k].append(q / q.sum(-1, keepdim=True))
     return {k: torch.stack(v, 1) for k, v in out.items()}
 

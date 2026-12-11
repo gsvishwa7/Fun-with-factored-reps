@@ -3,8 +3,11 @@
 The published FactoredGenerativeProcess samples a noisy token and then updates the factor states with that
 noisy token. Eq. 33 instead corrupts only the observation: the factors evolve with the clean token.
 Here the clean factors are simulated and each emitted token is replaced, with probability eps, by a uniformly
-random token (including itself, matching the repo blur matrix). Eq. 33 as printed excludes itself, which is
-the same channel with eps rescaled: eps_here = eps_Eq33 * 432/431.
+random OTHER token, exactly as Eq. 33 is printed (and as in bsg). The repo's blur matrix instead allows the
+replacement to be the same token; that channel is Eq. 33 with eps rescaled by 431/432.
+Pure noise is eps = 431/432; at eps = 1 the observed token is never the clean one.
+
+Runs trained before this change used the any-token channel: such a run at eps is Eq. 33 at eps * 431/432.
 
 States returned when return_all_states=True are the marginals of the exact joint Bayesian posterior given the
 NOISY tokens (the observer's beliefs), not the hidden clean states, because run.py uses them as regression
@@ -63,10 +66,14 @@ class Eq33Process(FactoredGenerativeProcess):
         for s in start[1:]:
             joint = jnp.tensordot(joint, s, axes=0)
 
+        # Eq. 33: T_obs(x) = (1 - eps) T(x) + eps / (V - 1) * sum_{y != x} T(y) = keep * T(x) + spread * T_net
+        v = self._num_tokens()
+        spread = self.noise_epsilon / (v - 1)
+        keep = 1 - self.noise_epsilon - spread
+
         def step(j, tok):
             ids = self.encoder.token_to_tuple(tok)
-            new = (1 - self.noise_epsilon) * apply(j, [self.transition_matrices[i][0][ids[i]] for i in range(n)])
-            new = new + (self.noise_epsilon / self._num_tokens()) * apply(j, net)
+            new = keep * apply(j, [self.transition_matrices[i][0][ids[i]] for i in range(n)]) + spread * apply(j, net)
             total = marginals(new)[0] @ ones[0]
             return new / total, marginals(j)
 
@@ -86,8 +93,9 @@ class Eq33Process(FactoredGenerativeProcess):
                 new.append(s / (s @ one))
                 subs.append(z)
             clean = self.encoder.tuple_to_token(tuple(subs))
-            rand = jax.random.randint(k_rand, (), 0, self._num_tokens())
-            noisy = jnp.where(jax.random.uniform(k_flip) < self.noise_epsilon, rand, clean)
+            v = self._num_tokens()
+            other = (clean + jax.random.randint(k_rand, (), 1, v)) % v  # uniformly random token other than clean
+            noisy = jnp.where(jax.random.uniform(k_flip) < self.noise_epsilon, other, clean)
             return tuple(new), noisy
 
         final, tokens = jax.lax.scan(step, state, jax.random.split(key, sequence_len))

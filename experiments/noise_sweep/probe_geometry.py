@@ -36,7 +36,7 @@ def targets(th, data, x, eps):
             m = fac
             joint = th.kron(fac)
         else:
-            new = (1 - eps) * th.apply(joint, [th.T[n][ids[n]] for n in range(5)]) + (eps / A.NV) * th.apply(joint, th.net)
+            new = th.eq33_update(joint, th.ops(ids), eps)
             joint = new / (new @ onej)[:, None]
             m = th.marginals(joint)
         mg.append(torch.stack(m, 1))

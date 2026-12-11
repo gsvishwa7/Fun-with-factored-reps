@@ -24,8 +24,15 @@ Everything else in the repository is the original code. Nothing outside this fol
 - **`repo`**: the channel as implemented in the published code (`fwh_core/generative_processes/factored_generative_process.py`).
   Here the joint and factored beliefs are identical, as `discrepancy.pdf` explains.
 
-ε is the probability that a token is replaced by a uniform draw from all 432 tokens, possibly itself. This is the code's
-`noise_epsilon`. The paper's Eq. 33 excludes the token itself; that convention differs from this one by 0.2%.
+For `eq33` data, ε follows Eq. 33 exactly (as bsg does): with probability ε the token is replaced by a uniformly random
+*other* token, so T_obs(x) = (1 − ε) T(x) + ε/431 · Σ_{y≠x} T(y). The single definition is `analyze.channel`, and the
+training generator `eq33.py` matches it. Pure noise is ε = 431/432, and at ε = 1 the observed token is never the clean
+one. For `repo` data, ε is the published code's `noise_epsilon`: the replacement is a uniform draw from all 432 tokens,
+possibly the same one.
+
+Runs and results produced before this change used the any-token convention for `eq33` as well. A run at ε then equals
+Eq. 33 at ε · 431/432. The difference is negligible: the exact predictions differ by KL ≈ 1.5e-7 nats at ε = 0.5, against
+joint-vs-factored gaps of about 1e-4.
 
 ## Training code
 

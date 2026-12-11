@@ -42,14 +42,10 @@ def beliefs(th, data, x, eps):
             fac = th.step_factor(fac, ids)
             J, m, lo = th.kron(fac), fac, fac
         else:
-            new = (1 - eps) * th.apply(J, Tk) + (eps / A.NV) * th.apply(J, th.net)
+            new = th.eq33_update(J, Tk, eps)
             J = new / (new @ onej)[:, None]
             m = th.marginals(J)
-            up = []
-            for n in range(5):
-                t = (1 - eps) * torch.einsum("bi,bij->bj", loc[n], Tk[n]) + (eps / A.V_SIZES[n]) * (loc[n] @ th.net[n])
-                up.append(t / (t @ th.one[n])[:, None])
-            loc = lo = up
+            loc = lo = th.local_update(loc, Tk, eps)
         js.append(J), ms.append(torch.cat(m, 1)), ls.append(torch.cat(lo, 1))
     return torch.stack(js, 1), torch.stack(ms, 1), torch.stack(ls, 1)
 

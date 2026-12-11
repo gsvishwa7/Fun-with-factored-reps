@@ -2,7 +2,8 @@
 
 Belief states are compared as next-token distributions. For these factors the map from a belief state to the next
 clean-token distribution is injective (each factor's state->subtoken map has rank 3, so the joint map has rank 243),
-and the channel (1-eps) p + eps/V is invertible for eps < 1, so nothing about the state is lost and no probe is fitted.
+and the channel keep * p + spread (see `channel`) is invertible whenever keep != 0, so nothing about the state is lost
+and no probe is fitted.
 
 References (exact, from the noisy tokens each model actually saw):
   eq33 data: joint = exact Bayesian filter of Eq. 33; factored = product of that posterior's marginals (paper Eq. 14-15)
@@ -22,6 +23,26 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 V_SIZES = [3, 3, 3, 4, 4]
 NV = 432
+
+
+def channel(eps, data="eq33"):
+    """The token channel as (keep, spread): the observed-token law is keep * clean + spread, and for eq33 data the
+    joint observation operator is T_obs(x) = keep * T(x) + spread * T_net.
+      eq33  Eq. 33 as printed: with probability eps the token is replaced by a uniformly random OTHER token,
+            T_obs(x) = (1 - eps) T(x) + eps / (V - 1) * sum_{y != x} T(y), so keep = 1 - eps V / (V - 1) and
+            spread = eps / (V - 1). Equivalently the token is replaced with probability 1 - keep by a uniform token that
+            may be the same one, so each factor's sub-token is replaced with probability 1 - keep by a uniform sub-token.
+            Pure noise (keep = 0) is eps = (V - 1) / V = 431/432; at eps = 1 the observed token is never the clean one.
+      repo  the published blur matrix (fwh_core noisy_channel.py), (1 - eps) I + eps / V: keep = 1 - eps, spread = eps / V."""
+    if data == "eq33":
+        return 1 - eps * NV / (NV - 1), eps / (NV - 1)
+    return 1 - eps, eps / NV
+
+
+def blur(p, eps, data="eq33"):
+    """Clean next-token distribution(s) p [..., V] -> observed-token distribution(s) under the channel."""
+    keep, spread = channel(eps, data)
+    return keep * p.clamp_min(0) + spread
 
 
 def load_ops(device):
@@ -97,13 +118,31 @@ class Theory:
             new.append(s / (s @ self.one[n])[:, None])
         return new
 
+    def ops(self, ids):
+        """Per-factor operators [B, d, d] of the sub-tokens ids."""
+        return [self.T[n][ids[n]] for n in range(5)]
+
+    def eq33_update(self, s, Tk, eps):
+        """Unnormalised Eq. 33 update of joint states s [B, 243] on an observed token with per-factor operators Tk."""
+        keep, spread = channel(eps)
+        return keep * self.apply(s, Tk) + spread * self.apply(s, self.net)
+
+    def local_update(self, st, Tk, eps):
+        """Noise-aware per-factor trackers (eq33 data): factor n's sub-token is replaced with probability 1 - keep by a
+        uniform sub-token, and the factors are updated separately. Returns the normalised per-factor states."""
+        keep, _ = channel(eps)
+        new = []
+        for n in range(5):
+            t = keep * torch.einsum("bi,bij->bj", st[n], Tk[n]) + ((1 - keep) / V_SIZES[n]) * (st[n] @ self.net[n])
+            new.append(t / (t @ self.one[n])[:, None])
+        return new
+
     def sample(self, data, b, length, eps, gen):
         st = [i.expand(b, -1) for i in self.init]
         toks = []
         for _ in range(length):
             if data == "repo":
-                p = (1 - eps) * self.product_out(st).clamp_min(0) + eps / NV
-                x = torch.multinomial(p, 1, generator=gen)[:, 0]
+                x = torch.multinomial(blur(self.product_out(st), eps, "repo"), 1, generator=gen)[:, 0]
                 st = self.step_factor(st, self.decode(x))
             else:
                 ids = [torch.multinomial((st[n] @ self.out[n]).clamp_min(0), 1, generator=gen)[:, 0] for n in range(5)]
@@ -111,15 +150,17 @@ class Theory:
                 x = ids[0]
                 for n in range(1, 5):
                     x = x * V_SIZES[n] + ids[n]
+                # Eq. 33: with probability eps, replace by a uniformly random OTHER token
                 flip = torch.rand(b, generator=gen, device=self.dev) < eps
-                x = torch.where(flip, torch.randint(0, NV, (b,), generator=gen, device=self.dev), x)
+                shift = torch.randint(1, NV, (b,), generator=gen, device=self.dev)
+                x = torch.where(flip, (x + shift) % NV, x)
             toks.append(x)
         return torch.stack(toks, 1)
 
     def references(self, data, x, eps):
         """Next-token distributions after 1..L observed tokens: (joint, factored), each [B, L, V]."""
         b, L = x.shape
-        blur = lambda p: (1 - eps) * p.clamp_min(0) + eps / NV
+        bl = lambda p: blur(p, eps, data)
         joint = self.kron([i.expand(b, -1) for i in self.init])
         fac = [i.expand(b, -1) for i in self.init]
         onej = self.kron([o[None] for o in self.one])[0]
@@ -128,13 +169,13 @@ class Theory:
             ids = self.decode(x[:, l])
             if data == "repo":
                 fac = self.step_factor(fac, ids)
-                pf.append(blur(self.product_out(fac)))
+                pf.append(bl(self.product_out(fac)))
                 pj.append(pf[-1])
             else:
-                new = (1 - eps) * self.apply(joint, [self.T[n][ids[n]] for n in range(5)]) + (eps / NV) * self.apply(joint, self.net)
+                new = self.eq33_update(joint, self.ops(ids), eps)
                 joint = new / (new @ onej)[:, None]
-                pj.append(blur(self.joint_out(joint)))
-                pf.append(blur(self.product_out(self.marginals(joint))))
+                pj.append(bl(self.joint_out(joint)))
+                pf.append(bl(self.product_out(self.marginals(joint))))
         norm = lambda l: (lambda p: p / p.sum(-1, keepdim=True))(torch.stack(l, 1))
         return norm(pj), norm(pf)
 
@@ -145,16 +186,13 @@ class Theory:
         position), the correlations dropped at one step are lost for all later updates. Same as `adf` in
         fit_candidates.py."""
         b, L = x.shape
-        blur = lambda p: (1 - eps) * p.clamp_min(0) + eps / NV
         onej = self.kron([o[None] for o in self.one])[0]
         st = [i.expand(b, -1) for i in self.init]
         out = []
         for l in range(L):
-            ids = self.decode(x[:, l])
-            p = self.kron(st)
-            p = (1 - eps) * self.apply(p, [self.T[n][ids[n]] for n in range(5)]) + (eps / NV) * self.apply(p, self.net)
+            p = self.eq33_update(self.kron(st), self.ops(self.decode(x[:, l])), eps)
             st = self.marginals(p / (p @ onej)[:, None])
-            out.append(blur(self.product_out(st)))
+            out.append(blur(self.product_out(st), eps))
         p = torch.stack(out, 1)
         return p / p.sum(-1, keepdim=True)
 

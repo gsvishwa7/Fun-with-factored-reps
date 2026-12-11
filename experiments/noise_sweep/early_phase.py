@@ -29,28 +29,21 @@ def marg_product(th, joint):
 def references(th, x, eps):
     """pj, pf for all positions, plus extra candidate predictors (joint from the last token only, marginals of it, local trackers)."""
     b, L = x.shape
-    blur = lambda p: (1 - eps) * p.clamp_min(0) + eps / A.NV
     onej = th.kron([o[None] for o in th.one])[0]
     init = th.kron([i.expand(b, -1) for i in th.init])
     joint = init
     loc = [i.expand(b, -1) for i in th.init]
     out = {k: [] for k in ("joint", "marginals", "local", "last_joint", "last_marginals")}
     for l in range(L):
-        ids = th.decode(x[:, l])
-        Tk = [th.T[n][ids[n]] for n in range(5)]
-        net = lambda s: (1 - eps) * th.apply(s, Tk) + (eps / A.NV) * th.apply(s, th.net)
-        n = net(joint)
+        Tk = th.ops(th.decode(x[:, l]))
+        n = th.eq33_update(joint, Tk, eps)
         joint = n / (n @ onej)[:, None]
-        last = net(init)
+        last = th.eq33_update(init, Tk, eps)
         last = last / (last @ onej)[:, None]
-        up = []
-        for k in range(5):
-            t = (1 - eps) * torch.einsum("bi,bij->bj", loc[k], Tk[k]) + (eps / A.V_SIZES[k]) * (loc[k] @ th.net[k])
-            up.append(t / (t @ th.one[k])[:, None])
-        loc = up
+        loc = th.local_update(loc, Tk, eps)
         for k, v in (("joint", th.joint_out(joint)), ("marginals", marg_product(th, joint)), ("local", th.product_out(loc)),
                      ("last_joint", th.joint_out(last)), ("last_marginals", marg_product(th, last))):
-            q = blur(v)
+            q = A.blur(v, eps)
             out[k].append(q / q.sum(-1, keepdim=True))
     return {k: torch.stack(v, 1) for k, v in out.items()}
 
