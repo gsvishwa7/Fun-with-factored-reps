@@ -1,4 +1,9 @@
-"""Is the model's belief state the factored one or the joint one?  (Eq. 33 data, every checkpoint, eps 0.5-0.9)
+"""Is the model's belief state the factored one or the joint one?  (Eq. 33 data, every checkpoint of every run of a sweep)
+
+    python belief_match.py --runs runs/eq33_250k_b5000   # compute -> results/belief_match_eq33_250k_b5000.json
+    python belief_match.py --runs runs/eq33 --plot       # figure (.png next to the .json) and table from saved results
+    python belief_match.py --selftest                    # calibration on synthetic predictors with known answers
+    python belief_match.py --runs ... --test             # 2,000 sequences, first run only, nothing saved
 
 Only the CONTENT of the belief is measured, not how it is stored. The belief is read from the model's next-token
 distribution, with no probe: the clean next-token distribution is A b, with A = kron of the five per-factor
@@ -22,23 +27,25 @@ otherwise leak into the D coefficient (by up to -0.4). The outputs per checkpoin
     position   = b / s                                      0 = factored belief, 1 = joint belief
 Calibration (--selftest): exact, tempered (faint), mixed-with-uniform, unevenly learned and noisy versions of the
 factored prediction give position 0 +- 0.03; the same versions of the joint prediction give 1 +- 0.1.
-Control: the network trained on pure noise (eps = 1.0), evaluated on the same data, is the floor for s and b.
-Standard errors: jackknife over chunks of sequences. Results: results/belief_match.json.
+Control (optional, --control; default <runs>/eps_1.0 if it exists): a network trained on pure noise, evaluated on the
+same data, is the floor for s and b. In runs/eq33, eps_1.0 is pure noise (those runs used the any-token channel).
+Standard errors: jackknife over chunks of sequences.
 """
 
+import argparse
 import itertools
 import json
+import math
 import os
-import sys
 
 import torch
 
 import analyze as A
 
-EPS = ["0.5", "0.6", "0.7", "0.8", "0.9"]
-OUT = os.path.join(A.HERE, "results", "belief_match.json")
+DEV = "cuda"
 SHAPE = (3, 3, 3, 4, 4)
 SUBSETS = [(k,) for k in range(5)] + list(itertools.combinations(range(5), 2))
+S_MIN = 0.05  # position is shown only once the model has at least 5% of the factored signal
 
 
 def subtoken_preds(p, eps):
@@ -102,7 +109,7 @@ def estimate(chunks):
 
 def selftest(th):
     """Synthetic predictors with known answers: factored-like ones must give position ~0, joint-like ones ~1."""
-    gen = torch.Generator(device="cuda").manual_seed(5)
+    gen = torch.Generator(device=DEV).manual_seed(5)
     temper = lambda p, t: (p.log() * t).softmax(-1)
 
     def uneven(p, eps, t):  # product belief, factor k learned to fraction t[k]
@@ -112,7 +119,7 @@ def selftest(th):
         x = th.sample("eq33", 4000, 7, eps, gen)
         pj, pf = th.references("eq33", x, eps)
         u = torch.full_like(pj, 1 / A.NV)
-        err = lambda p: (p.log() + 0.01 * torch.randn(p.shape, generator=gen, device="cuda", dtype=p.dtype)).softmax(-1)
+        err = lambda p: (p.log() + 0.01 * torch.randn(p.shape, generator=gen, device=DEV, dtype=p.dtype)).softmax(-1)
         cands = {}
         for name, p in (("factored", pf), ("joint", pj)):
             cands.update({name: p, f"{name} tempered 0.05": temper(p, .05), f"{name} tempered 0.3": temper(p, .3),
@@ -125,52 +132,144 @@ def selftest(th):
             print(f"   {name:36s} s={r['s']:+.3f}  b={r['b']:+.4f}  position={r['position']:+.3f}+-{r['position_se']:.3f}")
 
 
-def run_eps(th, e, model, n, ch):
-    eps = float(e)
+def run_eps(th, model, eps, run, control, n, ch):
+    """s, b and position at every checkpoint of run (and of the control run, if any), on n fresh sequences at eps."""
     sds = {}
-    for which, run in (("own", f"eps_{e}"), ("ctl", "eps_1.0")):
-        ck = os.path.join(A.HERE, "runs", "eq33", run, "checkpoints")
-        for s in sorted(int(q) for q in os.listdir(ck)):
-            sds[(which, s)] = torch.load(os.path.join(ck, str(s), "model.pt"), map_location="cuda", weights_only=True)
+    for which, r in (("own", run), ("ctl", control)):
+        for s in A.checkpoint_steps(r) if r else []:
+            sds[(which, s)] = torch.load(os.path.join(r, "checkpoints", str(s), "model.pt"), map_location=DEV, weights_only=True)
     acc = {k: [] for k in sds}
-    gen = torch.Generator(device="cuda").manual_seed(777)
+    gen = torch.Generator(device=DEV).manual_seed(777)
     for c0 in range(0, n, ch):
         x = th.sample("eq33", ch, 7, eps, gen)
         refs = Refs(*th.references("eq33", x, eps), eps)
-        inp = torch.cat([torch.full((ch, 1), A.NV, device="cuda"), x], 1)
+        inp = torch.cat([torch.full((ch, 1), A.NV, device=DEV), x], 1)
         with torch.no_grad():
             for k, sd in sds.items():
                 model.load_state_dict(sd)
                 p = model(inp)[:, 1:].double().softmax(-1)[..., :A.NV]
                 acc[k].append(refs.sums(p / p.sum(-1, keepdim=True)))
         del refs
-        print(f"  eps={e} sequences {c0 + ch}/{n}", flush=True)
+        print(f"  eps={eps} sequences {c0 + ch}/{n}", flush=True)
     res = {"own": [], "ctl": []}
     for (which, s), chunks in sorted(acc.items()):
         res[which].append(dict(step=s, **estimate(chunks)))
     return res
 
 
-if __name__ == "__main__":
+def table(R):
+    print(f"\n{'eps':>4} {'step':>6} {'s':>14} {'b':>16} {'position b/s':>16} {'ctl s':>8} {'ctl b':>8} {'KL(j|m)':>9} {'KL(f|m)':>9} {'KL(j|f)':>9}")
+    for e in sorted(R, key=float):
+        own, ctl = R[e]["own"], {r["step"]: r for r in R[e]["ctl"]}
+        for step in A.summary_steps([r["step"] for r in own]):
+            r = next(q for q in own if q["step"] == step)
+            c = ctl.get(step)
+            pos = "n/a" if r["s"] <= S_MIN or math.isnan(r["position"]) else f"{r['position']:+.3f}±{r['position_se']:.3f}"
+            cs, cb = (f"{c['s']:+.4f}", f"{c['b']:+.4f}") if c else ("-", "-")
+            print(f"{e:>4} {step:>6} {r['s']:+.4f}±{r['s_se']:.4f} {r['b']:+.5f}±{r['b_se']:.5f} {pos:>16} "
+                  f"{cs:>8} {cb:>8} {r['kl_j_m']:.2e} {r['kl_f_m']:.2e} {r['kl_j_f']:.2e}")
+
+
+def plot(path, title):
+    """Per eps: the factored signal s and the joint correction b over training (top), and the position b / s (bottom)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    BLUE, INK, MUTED, LIGHT, GRID = "#257de0", "#191919", "#666666", "#b3b3b3", "#e6e6e6"
+    plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "grid.color": GRID,
+                         "grid.linewidth": 0.6, "axes.axisbelow": True, "axes.edgecolor": MUTED, "xtick.color": MUTED, "ytick.color": MUTED,
+                         "axes.labelcolor": INK, "text.color": INK, "lines.linewidth": 2, "axes.titlesize": 10, "axes.titleweight": "bold",
+                         "axes.titlelocation": "left"})
+    R = json.load(open(path))
+    eps = sorted(R, key=float)
+    col = lambda rows, k: [r[k] for r in rows]
+    ncol = min(len(eps), 5)
+    nrow = -(-len(eps) // ncol)
+    fig, ax = plt.subplots(2 * nrow, ncol, figsize=(3.1 * ncol, 5.6 * nrow), squeeze=False)
+    for i in range(nrow * ncol):
+        top, bot = ax[2 * (i // ncol), i % ncol], ax[2 * (i // ncol) + 1, i % ncol]
+        if i >= len(eps):
+            top.axis("off"), bot.axis("off")
+            continue
+        e = eps[i]
+        own, ctl = [r for r in R[e]["own"] if r["step"] >= 50], [r for r in R[e]["ctl"] if r["step"] >= 50]  # step-0 nets are pure noise
+        st = col(own, "step")
+        top.plot(st, col(own, "s"), color=MUTED, lw=1.5, ls="--", label="s: factored signal learned\n(joint belief: b would follow this)")
+        if ctl:
+            top.plot(col(ctl, "step"), col(ctl, "b"), color=LIGHT, lw=1.5, label="b of noise-trained control")
+        top.plot(st, col(own, "b"), color=BLUE, label="b: joint correction learned")
+        top.axhline(0, color=MUTED, lw=0.8)
+        top.set_title(f"ε = {e}")
+        if i % ncol == 0:
+            top.set_ylabel("share of the signal in the model")
+        keep = [r for r in own if r["s"] > S_MIN]
+        bot.axhline(1, color=MUTED, lw=0.8, ls="--")
+        bot.axhline(0, color=MUTED, lw=0.8, ls="--")
+        bot.text(1.0, 1.0, " joint", transform=bot.get_yaxis_transform(), va="center", ha="left", color=MUTED, fontsize=8, clip_on=False)
+        bot.text(1.0, 0.0, " factored", transform=bot.get_yaxis_transform(), va="center", ha="left", color=MUTED, fontsize=8, clip_on=False)
+        if keep:
+            x, p, se = col(keep, "step"), col(keep, "position"), col(keep, "position_se")
+            bot.fill_between(x, [v - 2 * s for v, s in zip(p, se)], [v + 2 * s for v, s in zip(p, se)], color=BLUE, alpha=0.2, lw=0)
+            bot.plot(x, p, color=BLUE)
+        else:
+            bot.text(0.5, 0.5, f"never learned\n(s < {S_MIN} at every step)", transform=bot.transAxes, ha="center", va="center", color=MUTED)
+        bot.set_ylim(-0.25, 1.25)
+        bot.set_xlabel("training step")
+        if i % ncol == 0:
+            bot.set_ylabel("position b / s  (±2 s.e.)")
+        for a in (top, bot):
+            a.set_xscale("log")
+            a.set_xlim(st[0], st[-1])
+    fig.suptitle(f"Is the model's belief factored or joint?  Eq. 33 data, {title}", x=0.01, ha="left", fontweight="bold")
+    fig.legend(*ax[0, 0].get_legend_handles_labels(), frameon=False, fontsize=8, ncol=3, loc="upper right", bbox_to_anchor=(0.99, 0.995))
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.03 / nrow))
+    png = path[:-len(".json")] + ".png"
+    fig.savefig(png, dpi=160)
+    print("wrote", png)
+    table(R)
+
+
+def main():
+    global DEV
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--runs", default=os.path.join(A.HERE, "runs", "eq33_250k_b5000"), help="sweep folder holding eps_<e>/ runs")
+    ap.add_argument("--eps", nargs="+", help="only these runs (default: every finished run except the control)")
+    ap.add_argument("--control", help="run whose network was trained on pure noise (default: <runs>/eps_1.0 if it exists)")
+    ap.add_argument("--plot", action="store_true", help="draw the figure and print the table from the saved results; no computation")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--test", action="store_true", help="2,000 sequences on the first run only; nothing is saved")
+    ap.add_argument("--device", default=DEV)
+    args = ap.parse_args()
+    DEV = args.device
+    name = os.path.basename(os.path.normpath(args.runs))
+    out = os.path.join(A.HERE, "results", f"belief_match_{name}.json")
+    if args.plot:
+        plot(out, f"runs/{name}")
+        return
+    th = A.Theory(DEV)
+    if args.selftest:
+        selftest(th)
+        return
     if os.name == "nt":  # keep Windows awake while it runs
         import ctypes
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
-    th = A.Theory("cuda")
-    if "--selftest" in sys.argv:
-        selftest(th)
-        raise SystemExit
-    test = "--test" in sys.argv
-    n, ch = (2000, 500) if test else (50_000, 2000)
-    model = A.build_model("cuda")
-    res = json.load(open(OUT)) if os.path.exists(OUT) and not test else {}
-    for e in EPS[:1] if test else EPS:
+    runs = A.finished_runs(args.runs)
+    control = args.control or runs.get("1.0")
+    runs = {e: r for e, r in runs.items() if r != control and (not args.eps or e in args.eps)}
+    print(f"runs: {list(runs)}; control: {control}", flush=True)
+    n, ch = (2000, 500) if args.test else (50_000, 2000)
+    model = A.build_model(DEV)
+    res = json.load(open(out)) if os.path.exists(out) and not args.test else {}
+    for e, run in list(runs.items())[:1] if args.test else runs.items():
         if e in res:
             print("have", e)
             continue
-        res[e] = run_eps(th, e, model, n, ch)
-        for r in res[e]["own"]:
-            if r["step"] in (0, 100, 1000, 2000, 3000, 5000, 7000, 9999):
-                print(f"  {e} step {r['step']:5d}  s={r['s']:+.4f}+-{r['s_se']:.4f}  b={r['b']:+.5f}+-{r['b_se']:.5f}  "
-                      f"position={r['position']:+.3f}+-{r['position_se']:.3f}", flush=True)
-        if not test:
-            json.dump(res, open(OUT, "w"))
+        res[e] = run_eps(th, model, float(e), run, control, n, ch)
+        table({e: res[e]})
+        if not args.test:
+            json.dump(res, open(out, "w"))
+
+
+if __name__ == "__main__":
+    main()

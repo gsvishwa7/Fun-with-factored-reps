@@ -1,13 +1,16 @@
-"""Long Eq. 33 sweep: 250k steps at batch 10000, log-spaced checkpoints, one run at a time (about 7 h per run).
+"""Training sweep over eps: 250k steps at batch 5000, log-spaced checkpoints, two runs at a time (~6 h per pair).
 
-    python sweep_long.py --dry-run          # print the runs, the commands and the checkpoint steps
-    python sweep_long.py                    # run the sweep; finished runs (DONE file) are skipped
-    python sweep_long.py --eps 0.5 --steps 2000 --out <dir> --parallel 1    # e.g. a short test
+    python sweep.py --dry-run               # print the runs, the commands and the checkpoint steps
+    python sweep.py                         # run the sweep; finished runs (DONE file) are skipped
+    python sweep.py --eps 0.5 --steps 2000 --out <dir> --parallel 1    # e.g. a short test
+    python sweep.py --data repo ...         # the published code's channel instead of Eq. 33
 
 Run with the repo's .venv python. Each run is the unmodified experiments/training/run.py (config repro_noise_eps_0.5,
-the paper's training code, including its windowed-plateau LR scheduler unless --constant-lr) on eq33 data (Eq. 33
-exactly, see eq33.py), started through launch.py. Output: <out>/eps_<e>/checkpoints/<step>/model.pt, train.log, and DONE
-when the last checkpoint exists. A half-finished run is moved aside, not deleted, and restarted from step 0.
+the paper's training code, including its windowed-plateau LR scheduler unless --constant-lr), started through
+launch.py, on eq33 data (Eq. 33 exactly, see eq33.py) or repo data (the published FactoredGenerativeProcess).
+Output (default runs/<data>_<steps>_b<batch>, e.g. runs/eq33_250k_b5000): <out>/eps_<e>/checkpoints/<step>/model.pt,
+train.log, and DONE when the last checkpoint exists. A half-finished run is moved aside, not deleted, and restarted
+from step 0.
 
 Checkpoints: steps 0-9, then 16 per decade (5 in [1, 2) x 10^k, 6 in [2, 5) x 10^k, 5 in [5, 10) x 10^k), then the final
 step: 82 checkpoints for 250k steps (~3 MB each). Everything in the planned geometry GIFs is computed afterwards from
@@ -24,7 +27,10 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 TRAIN = os.path.normpath(os.path.join(HERE, "..", "training"))
 EPS = ["0.02", "0.1", "0.2", "0.25", "0.4", "0.5", "0.6", "0.7", "0.75"]
-TARGET = "fwh_core.generative_processes.eq33.build_eq33_process_from_spec"
+TARGETS = {
+    "eq33": "fwh_core.generative_processes.eq33.build_eq33_process_from_spec",
+    "repo": "fwh_core.generative_processes.builder.build_factored_process_from_spec",
+}
 
 
 def log_schedule(steps):
@@ -55,8 +61,8 @@ def command(e, out, args, schedule):
     sched = "[" + ",".join(f"[{a},{b},{c}]" for a, b, c in schedule) + "]"
     cmd = [
         sys.executable, os.path.join(HERE, "launch.py"), "--config-name=repro_noise_eps_0.5",
-        f"run_name=eq33_long_eps_{e}",
-        f"generative_process.instance._target_={TARGET}",
+        f"run_name={args.data}_eps_{e}",
+        f"generative_process.instance._target_={TARGETS[args.data]}",
         f"generative_process.instance.noise_epsilon={e}",
         f"training.num_steps={args.steps}", f"training.batch_size={args.batch}",
         "training.evaluate_every=1000", "training.log_activations_every=10000",  # the paper's training defaults
@@ -70,18 +76,21 @@ def command(e, out, args, schedule):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--data", choices=sorted(TARGETS), default="eq33")
     ap.add_argument("--eps", nargs="+", default=EPS)
     ap.add_argument("--steps", type=int, default=250_000)
-    ap.add_argument("--batch", type=int, default=10_000)
-    ap.add_argument("--out", default=os.path.join(HERE, "runs", "eq33_250k"))
+    ap.add_argument("--batch", type=int, default=5_000)
+    ap.add_argument("--out", help="default runs/<data>_<steps>_b<batch>")
     # measured on the RTX 5080 (3000-step runs), 250k steps x 9 runs:
     #   batch 10000: 1 run 792k tokens/s, peak 11.7 GB (~63 h); 2 runs 2 x 421k (+6%), peak 15.0 GB of 16.3 GB (~59 h)
     #   batch  5000: 1 run 696k tokens/s, peak  9.3 GB (~36 h); 2 runs 2 x 422k (+21%), peak 11.7 GB (~30 h)
-    # So 1 at a time at batch 10000, and --parallel 2 is worth it at batch 5000.
-    ap.add_argument("--parallel", type=int, default=1, help="runs at the same time on the GPU (at most 2)")
+    # So --parallel 2 is worth it at batch 5000, and 1 at a time at batch 10000.
+    ap.add_argument("--parallel", type=int, default=2, help="runs at the same time on the GPU (at most 2)")
     ap.add_argument("--constant-lr", action="store_true", help="disable the paper's windowed-plateau LR reductions")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    if args.out is None:
+        args.out = os.path.join(HERE, "runs", f"{args.data}_{args.steps / 1000:g}k_b{args.batch}")
     args.out = os.path.abspath(args.out)  # the runs start in experiments/training, so a relative path would land there
 
     schedule = log_schedule(args.steps)

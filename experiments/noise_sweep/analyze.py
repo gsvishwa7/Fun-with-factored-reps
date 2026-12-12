@@ -1,21 +1,25 @@
-"""KL of the model's belief state to the factored and joint beliefs, for every checkpoint of the noise sweep.
+"""Shared library for the noise-sweep analyses (imported by kl_compare, belief_match, theory_gap and geometry).
+
+  channel, blur   the token channel: Eq. 33 exactly (eq33 data) or the published blur matrix (repo data)
+  Theory          the five factors' operators and the exact filters: sampling, joint posterior, its marginals, ADF,
+                  noise-aware local trackers, and the next-token predictions of each
+  build_model     the paper's transformer (load a checkpoint's model.pt into it)
+  finished_runs, checkpoint_steps, summary_steps   finding runs and checkpoints under runs/
 
 Belief states are compared as next-token distributions. For these factors the map from a belief state to the next
 clean-token distribution is injective (each factor's state->subtoken map has rank 3, so the joint map has rank 243),
 and the channel keep * p + spread (see `channel`) is invertible whenever keep != 0, so nothing about the state is lost
-and no probe is fitted.
+and no probe is needed.
 
 References (exact, from the noisy tokens each model actually saw):
-  eq33 data: joint = exact Bayesian filter of Eq. 33; factored = product of that posterior's marginals (paper Eq. 14-15)
-             (Theory.adf gives a third: the filter that re-factorizes after every token)
+  eq33 data: joint = exact Bayesian filter of Eq. 33; proj = product of that posterior's marginals (paper Eq. 14-15);
+             Theory.adf = the filter that re-factorizes after every token
   repo data: the published process; its exact Bayesian belief IS the factored one, so joint == factored
-Averages exclude the BOS position (as the paper does), where every predictor is uniform.
 """
 
-import argparse
-import json
 import math
 import os
+import re
 
 import numpy as np
 import torch
@@ -183,8 +187,7 @@ class Theory:
         """Next-token distributions [B, L, V] of the assumed-density filter (eq33 data): after every token the Eq. 33
         update is applied to the product of the per-factor beliefs, and the result is replaced by the product of its
         marginals before the next token. Unlike `factored` in `references` (the exact posterior's marginals at each
-        position), the correlations dropped at one step are lost for all later updates. Same as `adf` in
-        fit_candidates.py."""
+        position), the correlations dropped at one step are lost for all later updates."""
         b, L = x.shape
         onej = self.kron([o[None] for o in self.one])[0]
         st = [i.expand(b, -1) for i in self.init]
@@ -201,19 +204,6 @@ def kl(p, q):
     return (p * (p.clamp_min(1e-300).log() - q.clamp_min(1e-300).log())).sum(-1)
 
 
-def compare(pm, pj, pf):
-    """Per-sequence sums over positions, so means and standard errors can be formed over sequences."""
-    lm, lj, lf = pm.clamp_min(1e-300).log(), pj.log(), pf.log()
-    d = lj - lf
-    r = {
-        "kl_m_j": kl(pm, pj), "kl_m_f": kl(pm, pf), "kl_f_j": kl(pf, pj),
-        "kl_j_m": kl(pj, pm), "kl_f_m": kl(pf, pm), "kl_j_f": kl(pj, pf),
-        "ent_j": -(pj * lj).sum(-1),
-        "proj_num": (pj * (lm - lf) * d).sum(-1), "proj_den": (pj * d * d).sum(-1),
-    }
-    return {k: v.mean(1) for k, v in r.items()}
-
-
 def build_model(device):
     from transformer_lens import HookedTransformer, HookedTransformerConfig
     return HookedTransformer(HookedTransformerConfig(
@@ -221,105 +211,22 @@ def build_model(device):
         normalization_type="LN", device=device, seed=7)).eval()
 
 
-def n95(gram, total, count):
-    """Dimensions for 95% variance, from the streamed second moment and sum of the activations."""
-    cov = gram / count - torch.outer(total / count, total / count)
-    ev = torch.linalg.eigvalsh(cov).flip(0).clamp_min(0)
-    return int((ev.cumsum(0) / ev.sum() < 0.95).sum()) + 1
+def finished_runs(root):
+    """{eps: run dir} for the finished runs (<root>/eps_<eps>/DONE), in order of eps. Half-finished runs that the
+    sweep moved aside (eps_<eps>_partial_<time>) are skipped."""
+    runs = {}
+    for name in os.listdir(root):
+        m = re.fullmatch(r"eps_([0-9.]+)", name)
+        if m and os.path.exists(os.path.join(root, name, "DONE")):
+            runs[m.group(1)] = os.path.join(root, name)
+    return dict(sorted(runs.items(), key=lambda kv: float(kv[0])))
 
 
-def stats(v):
-    return float(v.mean()), float(v.std() / math.sqrt(len(v)))
+def checkpoint_steps(run):
+    return sorted(int(s) for s in os.listdir(os.path.join(run, "checkpoints")))
 
 
-def proj(num, den, reps=200, seed=0):
-    """Position on the factored(0) -> joint(1) line, with a bootstrap standard error over sequences."""
-    if float(den.mean()) < 1e-18:
-        return None, None
-    g = torch.Generator(device=num.device).manual_seed(seed)
-    boots = []
-    for _ in range(reps):
-        i = torch.randint(0, len(num), (len(num),), generator=g, device=num.device)
-        boots.append(float(num[i].mean() / den[i].mean()))
-    return float(num.mean() / den.mean()), float(np.std(boots))
-
-
-def analyze_run(data, eps, run_dir, theory, n_seq, seed, device, steps=None, chunk=500):
-    gen = torch.Generator(device=device).manual_seed(seed)
-    x = theory.sample(data, n_seq, 7, eps, gen)  # 7 observed tokens + BOS = the 8 input positions used in training
-    refs = [tuple(r.cpu() for r in theory.references(data, c, eps)) for c in x.split(chunk)]  # kept in RAM
-    inp = torch.cat([torch.full((n_seq, 1), NV, device=device), x], 1)
-    model = build_model(device)
-    ck = os.path.join(run_dir, "checkpoints")
-    all_steps = sorted(int(s) for s in os.listdir(ck))
-    rows = []
-    for s in all_steps if steps is None else [s for s in all_steps if s in steps]:
-        model.load_state_dict(torch.load(os.path.join(ck, str(s), "model.pt"), map_location=device, weights_only=True))
-        parts, bos, gram, total, count = [], 0.0, 0.0, 0.0, 0
-        with torch.no_grad():
-            for c, (pj, pf) in zip(inp.split(chunk), refs):
-                logits, cache = model.run_with_cache(c, names_filter="blocks.3.hook_resid_post")
-                a = cache["blocks.3.hook_resid_post"][:, 1:].flatten(0, 1).double()
-                gram, total, count = gram + a.T @ a, total + a.sum(0), count + len(a)
-                p = logits[:, 1:].double().softmax(-1)
-                bos += float(p[..., NV].sum())
-                pm = p[..., :NV] / p[..., :NV].sum(-1, keepdim=True)
-                parts.append({k: v.cpu() for k, v in compare(pm, pj.to(device), pf.to(device)).items()})
-        m = {k: torch.cat([q[k] for q in parts]) for k in parts[0]}
-        row = {"step": s, "n95": n95(gram, total, count), "bos_mass": bos / (n_seq * 7)}
-        for k in ("kl_m_j", "kl_m_f", "kl_f_j", "kl_j_m", "kl_f_m", "kl_j_f"):
-            row[k], row[k + "_se"] = stats(m[k])
-        row["score"], row["score_se"] = proj(m["proj_num"], m["proj_den"])
-        learnable = math.log(NV) - float(m["ent_j"].mean())
-        row["learnable"] = learnable
-        # share of learnable information the model has: 1 = Bayes optimal, 0 = as good as guessing uniformly
-        row["learned_frac"] = None if learnable < 1e-9 else 1 - row["kl_j_m"] / learnable
-        rows.append(row)
-        print(data, eps, json.dumps({k: (round(v, 8) if isinstance(v, float) else v) for k, v in row.items()}), flush=True)
-    return rows
-
-
-def selftest(theory, device):
-    gen = torch.Generator(device=device).manual_seed(5)
-    for data, eps in (("eq33", 0.5), ("eq33", 0.8), ("repo", 0.5)):
-        x = theory.sample(data, 4000, 7, eps, gen)
-        pj, pf = theory.references(data, x, eps)
-        uni = torch.full_like(pj, 1 / NV)
-        mid = (0.5 * (pj.log() + pf.log())).softmax(-1)
-        for name, pm in (("joint", pj), ("factored", pf), ("geometric mid", mid), ("uniform", uni)):
-            m = compare(pm, pj, pf)
-            sc = proj(m["proj_num"], m["proj_den"], reps=50)
-            print(f"{data} eps={eps} model={name:14s} KL(m|j)={float(m['kl_m_j'].mean()):.3e} KL(m|f)={float(m['kl_m_f'].mean()):.3e} "
-                  f"KL(f|j)={float(m['kl_f_j'].mean()):.3e} score={sc[0]}")
-
-
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--selftest", action="store_true")
-    ap.add_argument("--only", nargs=2, metavar=("DATA", "EPS"))
-    ap.add_argument("--steps", type=int, nargs="*")
-    ap.add_argument("--n", type=int, default=10000)
-    ap.add_argument("--device", default="cuda")
-    ap.add_argument("--allow-unfinished", action="store_true")
-    a = ap.parse_args()
-    th = Theory(a.device)
-    if a.selftest:
-        selftest(th, a.device)
-        raise SystemExit
-    out = os.path.join(HERE, "results")
-    os.makedirs(out, exist_ok=True)
-    for data in ("eq33", "repo"):
-        for e in ("0.5", "0.6", "0.7", "0.8", "0.9", "1.0"):
-            if a.only and (data, e) != tuple(a.only):
-                continue
-            d = os.path.join(HERE, "runs", data, f"eps_{e}")
-            if not a.allow_unfinished and not os.path.exists(os.path.join(d, "DONE")):
-                print("skip (not finished):", data, e)
-                continue
-            done = os.path.join(out, f"{data}_eps{e}.json")
-            if os.path.exists(done) and not a.allow_unfinished:
-                print("have:", data, e, flush=True)
-                continue
-            rows = analyze_run(data, float(e), d, th, a.n, 2024, a.device, set(a.steps) if a.steps else None)
-            if not a.allow_unfinished:
-                json.dump(rows, open(os.path.join(out, f"{data}_eps{e}.json"), "w"))
+def summary_steps(steps):
+    """The checkpoints worth printing in a summary: 1, 2 and 5 x 10^k from step 1000 on, and the last one."""
+    keep = [s for s in steps if s >= 1000 and str(s).rstrip("0") in ("1", "2", "5")]
+    return keep if steps[-1] in keep else keep + [steps[-1]]

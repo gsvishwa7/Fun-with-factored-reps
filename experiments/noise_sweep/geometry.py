@@ -1,8 +1,8 @@
 """Belief geometry over training for runs of the noise sweep, from their saved weight checkpoints: the analogue of
 bsg's pca_geometry figure and GIF (Shai et al. 2026, Figs. 2, 3, 12 and 14; App. E-H).
 
-    python geometry.py RUN [RUN ...]             # compute (GPU) and draw, e.g. runs/eq33_250k/eps_0.5
-    python geometry.py RUN --plot-only           # redraw from RUN/geometry.npz
+    python geometry.py RUN [RUN ...]             # compute (GPU) and draw, e.g. runs/eq33_250k_b5000/eps_0.5
+    python geometry.py RUN --plot                # redraw from RUN/geometry.npz; no computation
     python geometry.py RUN --steps 0 2000 9999   # only these checkpoints (a quick test)
 
 At every checkpoint, on the residual stream after the last block and before the final LayerNorm (blocks.3.hook_resid_post,
@@ -332,12 +332,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--steps", nargs="+", type=int)
-    ap.add_argument("--plot-only", action="store_true")
+    ap.add_argument("--plot", action="store_true", help="redraw from RUN/geometry.npz; no computation")
     ap.add_argument("--no-gif", action="store_true")
     args = ap.parse_args()
     for run in args.runs:
         run = os.path.abspath(run)
-        if not args.plot_only:
+        if not args.plot:
             compute(run, args.steps)
         parts = run.replace(os.sep, "/").split("/")
         label = "/".join(parts[parts.index("runs") + 1:] if "runs" in parts else parts[-2:])
