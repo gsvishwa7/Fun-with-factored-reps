@@ -45,7 +45,8 @@ On an RTX 5080 a pair of runs takes about 6 hours, so the default sweep takes ab
 **Raw data: `runs/<sweep>/eps_<ε>/`** (git-ignored). Each run holds the Hydra config (`.hydra/`), `train.log`, a `DONE`
 marker and `checkpoints/<step>/model.pt`. The one sweep so far is `runs/eq33_250k_b5000`, the default sweep above:
 checkpoints at steps 0–9, then 16 per decade, plus step 249,999. Its figures (`eps_<ε>/geometry.png`, `.gif` and
-`cev_grid.png`, `.gif`) are committed with `git add -f`; the checkpoints, logs and `geometry.npz` are not.
+`cev_grid.png`, `.gif`) and the numbers they are drawn from (`eps_<ε>/geometry.npz`, so `geometry.py --plot` and `--grid`
+work without the checkpoints) are committed with `git add -f`; the checkpoints and logs are not.
 
 An earlier, shorter sweep (ε 0.5–1.0, 10,000 steps, the any-token channel) has been deleted, together with its results.
 
