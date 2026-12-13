@@ -13,7 +13,7 @@ train.log, and DONE when the last checkpoint exists. A half-finished run is move
 from step 0.
 
 Checkpoints: steps 0-9, then 16 per decade (5 in [1, 2) x 10^k, 6 in [2, 5) x 10^k, 5 in [5, 10) x 10^k), then the final
-step: 82 checkpoints for 250k steps (~3 MB each). Everything in the planned geometry GIFs is computed afterwards from
+step: 81 checkpoints for 250k steps (~3 MB each). Everything in the planned geometry GIFs is computed afterwards from
 these weights, so their density sets the number of frames.
 """
 

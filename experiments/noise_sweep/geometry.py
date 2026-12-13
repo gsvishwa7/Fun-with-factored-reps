@@ -4,6 +4,8 @@ bsg's pca_geometry figure and GIF (Shai et al. 2026, Figs. 2, 3, 12 and 14; App.
     python geometry.py RUN [RUN ...]             # compute (GPU) and draw, e.g. runs/eq33_250k_b5000/eps_0.5
     python geometry.py RUN --plot                # redraw from RUN/geometry.npz; no computation
     python geometry.py RUN --steps 0 2000 9999   # only these checkpoints (a quick test)
+    python geometry.py RUN RUN ... --grid        # CEV panels of several computed runs side by side (Fig. 12 analogue,
+                                                 # bsg's pca_cev_grid), into their common folder
 
 At every checkpoint, on the residual stream after the last block and before the final LayerNorm (blocks.3.hook_resid_post,
 the paper's L3.resid.post), at positions 1-7 (the BOS position dropped, App. E-F):
@@ -23,6 +25,8 @@ marginals concatenated ("factored", direct sum) and the exact joint belief ("joi
 these are the eps-dependent beliefs, not the eps-independent ones behind the paper's dashed lines.
 
 Outputs in RUN: geometry.npz (everything computed), geometry.png (last checkpoint), geometry.gif (a frame per checkpoint).
+With --grid: cev_grid.png and cev_grid.gif in the runs' common folder (one frame per checkpoint, every run on the same
+step; the runs must share their checkpoint steps).
 """
 
 import argparse
@@ -43,6 +47,7 @@ RIDGE = 1e-8
 COLORS = ["#2c0594", "#8b0aa5", "#db5c68", "#f48849", "#f0c929"]
 THEORY = "#d1495b"
 OUT_NPZ, OUT_PNG, OUT_GIF = "geometry.npz", "geometry.png", "geometry.gif"
+GRID_PNG, GRID_GIF = "cev_grid.png", "cev_grid.gif"
 
 
 # ------------------------------------------------------------------------------------------------------------ compute
@@ -213,14 +218,39 @@ def cev(ev):
     return np.concatenate([[0], np.cumsum(ev) / ev.sum()])
 
 
+def step_x(steps):
+    """Training steps for log axes (step 0 drawn at 0.5)."""
+    return np.where(steps == 0, 0.5, steps).astype(float)
+
+
+def step_colours(steps):
+    from matplotlib import cm, colors as mcolors
+    xs = step_x(steps)
+    return mcolors.LogNorm(vmin=max(xs.min(), 0.5), vmax=xs.max()), cm.viridis_r
+
+
+def draw_cev(ax, d, i, norm, cmap, fontsize=9):
+    """CEV curves of checkpoints 0..i (i in bold, colour = log step), with the exact factored and joint beliefs dashed."""
+    xs = step_x(d["steps"])
+    for j in range(i + 1):
+        c = cev(d["eig"][j])
+        ax.plot(np.arange(len(c)), c, color=cmap(norm(xs[j])), lw=2.4 if j == i else 0.9, zorder=3 if j == i else 2)
+    for name, ev in (("Factored", d["theory_factored"]), ("Joint", d["theory_joint"])):
+        c = cev(ev)
+        ax.plot(np.arange(len(c)), c, "--", color=THEORY, lw=1.4)
+        k = n95(torch.as_tensor(ev))
+        at = k + 1.5 if name == "Factored" else 46
+        ax.text(at, c[min(int(at), len(c) - 1)] - 0.09, f"{name} ({k})", color=THEORY, fontsize=fontsize)
+    ax.set_xlim(0, 64), ax.set_ylim(0, 1.02)
+
+
 def draw(d, run, i, fig=None, label=None):
     """One frame: checkpoint index i (everything up to it on the training-step axes)."""
     import matplotlib.pyplot as plt
-    from matplotlib import cm, colors as mcolors
+    from matplotlib import cm
 
     steps = d["steps"]
-    S = len(steps)
-    xs = np.where(steps == 0, 0.5, steps).astype(float)
+    xs = step_x(steps)
     if fig is None:
         fig = plt.figure(figsize=(17, 10))
     fig.clf()
@@ -246,20 +276,10 @@ def draw(d, run, i, fig=None, label=None):
                 ax.set_title(("Theory", f"Activations\n(step {steps[i]:,})", "2 vary-one PCs\n(App. H.1.1)")[col], fontsize=11)
 
     right = gs[:, 5].subgridspec(3, 2, height_ratios=[1.15, 1, 1], hspace=0.55, wspace=0.3)
-    norm = mcolors.LogNorm(vmin=max(xs.min(), 0.5), vmax=xs.max())
-    cmap = cm.viridis_r
+    norm, cmap = step_colours(steps)
     # (b) CEV
     ax = fig.add_subplot(right[0, :])
-    for j in range(i + 1):
-        c = cev(d["eig"][j])
-        ax.plot(np.arange(len(c)), c, color=cmap(norm(xs[j])), lw=2.4 if j == i else 0.9, zorder=3 if j == i else 2)
-    for name, ev in (("Factored", d["theory_factored"]), ("Joint", d["theory_joint"])):
-        c = cev(ev)
-        ax.plot(np.arange(len(c)), c, "--", color=THEORY, lw=1.4)
-        k = n95(torch.as_tensor(ev))
-        at = k + 1.5 if name == "Factored" else 46
-        ax.text(at, c[min(int(at), len(c) - 1)] - 0.09, f"{name} ({k})", color=THEORY, fontsize=9)
-    ax.set_xlim(0, 64), ax.set_ylim(0, 1.02)
+    draw_cev(ax, d, i, norm, cmap)
     ax.set_xlabel("Dimension"), ax.set_ylabel("Cumulative variance")
     ax.set_title("(b) CEV of the residual stream (after the last block)", loc="left", fontsize=11)
     sm = cm.ScalarMappable(norm=norm, cmap=cmap)
@@ -328,20 +348,94 @@ def render(run, label=None, gif=True):
     plt.close(fig)
 
 
+def draw_grid(ds, i, fig, label):
+    """One frame of the CEV grid: every run's panel at checkpoint index i, on one step colour scale."""
+    import matplotlib.pyplot as plt
+
+    steps = ds[0]["steps"]
+    norm, cmap = step_colours(steps)
+    ncols = min(len(ds), 4 if len(ds) > 9 else 3)
+    nr = -(-len(ds) // ncols)
+    fig.clf()
+    gs = fig.add_gridspec(nr, ncols, hspace=0.42, wspace=0.12, left=0.06, right=0.98, top=1 - 0.75 / fig.get_figheight(),
+                          bottom=1.2 / fig.get_figheight())
+    for k, d in enumerate(ds):
+        ax = fig.add_subplot(gs[k // ncols, k % ncols])
+        draw_cev(ax, d, i, norm, cmap, fontsize=8)
+        ax.set_title(f"ε = {float(d['eps']):g}:  n95 {n95(torch.as_tensor(d['eig'][i]))}", fontsize=10, loc="left")
+        if k % ncols == 0:
+            ax.set_ylabel("Cumulative variance")
+        else:
+            ax.tick_params(labelleft=False)
+        if k + ncols >= len(ds):
+            ax.set_xlabel("Dimension")
+        else:
+            ax.tick_params(labelbottom=False)
+    H = fig.get_figheight()
+    cax = fig.add_axes([0.3, 0.35 / H, 0.4, 0.12 / H])
+    fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, orientation="horizontal")
+    cax.axvline(step_x(steps)[i], color=THEORY, lw=2.5)
+    cax.set_title("Training step (same scale in every panel)", fontsize=9)
+    fig.suptitle(f"CEV of the residual stream over training, {label}   step {steps[i]:,}\n"
+                 "dashed: exact ε-dependent factored (marginals, concatenated) and joint beliefs", fontsize=11, y=1 - 0.12 / H)
+
+
+def render_grid(runs, gif=True):
+    """Fig. 12 analogue: the CEV panel of every run, from their geometry.npz, into the runs' common folder."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from PIL import Image
+
+    ds = []
+    for run in runs:
+        z = np.load(os.path.join(run, OUT_NPZ))
+        ds.append({k: z[k] for k in z.files})
+    ds.sort(key=lambda d: float(d["eps"]))
+    steps = ds[0]["steps"]
+    assert all(np.array_equal(d["steps"], steps) for d in ds), "the grid needs runs with the same checkpoints"
+    folder = os.path.commonpath(runs) if len(runs) > 1 else os.path.dirname(runs[0])
+    label = run_label(folder)
+    ncols = min(len(ds), 4 if len(ds) > 9 else 3)
+    fig = plt.figure(figsize=(4.4 * ncols, 3.3 * -(-len(ds) // ncols) + 1.95))
+    draw_grid(ds, len(steps) - 1, fig, label)
+    fig.savefig(os.path.join(folder, GRID_PNG), dpi=110)
+    if gif:
+        frames = []
+        for i in range(len(steps)):
+            draw_grid(ds, i, fig, label)
+            fig.set_dpi(72)
+            fig.canvas.draw()
+            frames.append(Image.fromarray(np.asarray(fig.canvas.buffer_rgba())[..., :3]).quantize(colors=128, method=Image.Quantize.MEDIANCUT))
+        durations = [160] * (len(frames) - 1) + [2500]
+        frames[0].save(os.path.join(folder, GRID_GIF), save_all=True, append_images=frames[1:], duration=durations, loop=0, optimize=True)
+    plt.close(fig)
+    print(f"wrote {os.path.join(folder, GRID_PNG)}" + ("" if not gif else f" and {GRID_GIF}"), flush=True)
+
+
+def run_label(path):
+    """The path below runs/, for titles."""
+    parts = path.replace(os.sep, "/").split("/")
+    return "/".join(parts[parts.index("runs") + 1:] if "runs" in parts else parts[-2:])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--steps", nargs="+", type=int)
     ap.add_argument("--plot", action="store_true", help="redraw from RUN/geometry.npz; no computation")
+    ap.add_argument("--grid", action="store_true", help=f"only draw the CEV grid of the given runs from their geometry.npz "
+                                                        f"(Fig. 12 analogue), into their common folder: {GRID_PNG}, {GRID_GIF}")
     ap.add_argument("--no-gif", action="store_true")
     args = ap.parse_args()
-    for run in args.runs:
-        run = os.path.abspath(run)
+    runs = [os.path.abspath(r) for r in args.runs]
+    if args.grid:
+        render_grid(runs, gif=not args.no_gif)
+        return
+    for run in runs:
         if not args.plot:
             compute(run, args.steps)
-        parts = run.replace(os.sep, "/").split("/")
-        label = "/".join(parts[parts.index("runs") + 1:] if "runs" in parts else parts[-2:])
-        render(run, label=label, gif=not args.no_gif)
+        render(run, label=run_label(run), gif=not args.no_gif)
         print(f"wrote {os.path.join(run, OUT_PNG)}" + ("" if args.no_gif else f" and {OUT_GIF}"), flush=True)
 
 

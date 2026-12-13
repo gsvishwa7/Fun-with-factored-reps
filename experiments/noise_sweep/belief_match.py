@@ -1,7 +1,7 @@
 """Is the model's belief state the factored one or the joint one?  (Eq. 33 data, every checkpoint of every run of a sweep)
 
     python belief_match.py --runs runs/eq33_250k_b5000   # compute -> results/belief_match_eq33_250k_b5000.json
-    python belief_match.py --runs runs/eq33 --plot       # figure (.png next to the .json) and table from saved results
+    python belief_match.py --plot                        # figure (.png next to the .json) and table from saved results
     python belief_match.py --selftest                    # calibration on synthetic predictors with known answers
     python belief_match.py --runs ... --test             # 2,000 sequences, first run only, nothing saved
 
@@ -27,8 +27,8 @@ otherwise leak into the D coefficient (by up to -0.4). The outputs per checkpoin
     position   = b / s                                      0 = factored belief, 1 = joint belief
 Calibration (--selftest): exact, tempered (faint), mixed-with-uniform, unevenly learned and noisy versions of the
 factored prediction give position 0 +- 0.03; the same versions of the joint prediction give 1 +- 0.1.
-Control (optional, --control; default <runs>/eps_1.0 if it exists): a network trained on pure noise, evaluated on the
-same data, is the floor for s and b. In runs/eq33, eps_1.0 is pure noise (those runs used the any-token channel).
+Control (optional, --control <run>): a network trained on pure noise (with Eq. 33 exactly, eps = 431/432; at eps = 1 the
+token is never the clean one, which is informative), evaluated on the same data, is the floor for s and b.
 Standard errors: jackknife over chunks of sequences.
 """
 
@@ -235,7 +235,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", default=os.path.join(A.HERE, "runs", "eq33_250k_b5000"), help="sweep folder holding eps_<e>/ runs")
     ap.add_argument("--eps", nargs="+", help="only these runs (default: every finished run except the control)")
-    ap.add_argument("--control", help="run whose network was trained on pure noise (default: <runs>/eps_1.0 if it exists)")
+    ap.add_argument("--control", help="run whose network was trained on pure noise (Eq. 33: eps = 431/432); none by default")
     ap.add_argument("--plot", action="store_true", help="draw the figure and print the table from the saved results; no computation")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--test", action="store_true", help="2,000 sequences on the first run only; nothing is saved")
@@ -255,7 +255,7 @@ def main():
         import ctypes
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
     runs = A.finished_runs(args.runs)
-    control = args.control or runs.get("1.0")
+    control = args.control
     runs = {e: r for e, r in runs.items() if r != control and (not args.eps or e in args.eps)}
     print(f"runs: {list(runs)}; control: {control}", flush=True)
     n, ch = (2000, 500) if args.test else (50_000, 2000)

@@ -14,8 +14,8 @@ References, all compared as next-token distributions on the noisy tokens the mod
 
 Part 1 (no network): how far each reference is from the joint optimum, across eps (a fixed grid plus the runs' eps).
 Part 2: KL(model || reference) for every finished run of the sweep, at the summary checkpoints (analyze.summary_steps:
-1, 2, 5 x 10^k from step 1000, and the last), plus the control network (default <runs>/eps_1.0, pure noise in
-runs/eq33) if there is one. Positions 1-7 (BOS excluded).
+1, 2, 5 x 10^k from step 1000, and the last), plus a network trained on pure noise if one is given with --control.
+Positions 1-7 (BOS excluded).
 """
 
 import argparse
@@ -96,14 +96,14 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--runs", default=os.path.join(A.HERE, "runs", "eq33_250k_b5000"), help="sweep folder holding eps_<e>/ runs")
     ap.add_argument("--eps", nargs="+", help="only these runs (default: every finished run except the control)")
-    ap.add_argument("--control", help="run whose network was trained on pure noise (default: <runs>/eps_1.0 if it exists)")
+    ap.add_argument("--control", help="run whose network was trained on pure noise (Eq. 33: eps = 431/432); none by default")
     ap.add_argument("--steps", type=int, nargs="+", help="checkpoints to compare (default: analyze.summary_steps)")
     ap.add_argument("--n", type=int, default=20000, help="sequences per eps")
     ap.add_argument("--device", default=DEV)
     args = ap.parse_args()
     DEV = args.device
     runs = A.finished_runs(args.runs)
-    control = args.control or runs.get("1.0")
+    control = args.control
     runs = {e: r for e, r in runs.items() if r != control and (not args.eps or e in args.eps)}
     print(f"runs: {list(runs)}; control: {control}", flush=True)
     th = A.Theory(DEV)
