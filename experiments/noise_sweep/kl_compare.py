@@ -1,6 +1,7 @@
 """Plain KL comparison of the model's prediction with five reference beliefs (Eq. 33 data).
 
     python kl_compare.py --runs runs/eq33_250k_b5000   # -> results/kl_compare_eq33_250k_b5000.json
+    python kl_compare.py --plot                        # figure (.png next to the .json) from saved results
 
 References, all compared as next-token distributions on the noisy tokens the model sees:
   joint      exact Bayesian belief under Eq. 33 (the optimum; depends on eps)
@@ -92,6 +93,79 @@ def part2(th, runs, control, n, steps=None):
     return out
 
 
+# reference -> (label, colour, marker, line style); the colours follow the entity in every panel
+STYLE = {
+    "joint": ("joint (the optimum)", "#257de0", "o", "-"),
+    "proj": ("proj: product of the joint's marginals", "#f47230", "s", "-"),
+    "adf": ("ADF: re-factorized after every token", "#00b894", "^", "-"),
+    "naive": ("ε-independent factored", "#f2a600", "D", "-"),
+    "uniform": ("uniform", "#8c8c8c", None, "--"),
+}
+
+
+def plot(path, title):
+    """(a) each reference's distance from the joint optimum across eps; (b) the model's distance to each reference at the
+    last checkpoint; (c) one panel per run: the model's distance to each reference over training."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    INK, MUTED, GRID = "#191919", "#666666", "#e7e7e7"
+    plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "grid.color": GRID,
+                         "grid.linewidth": 0.6, "axes.axisbelow": True, "axes.edgecolor": "#c2c2c2", "xtick.color": MUTED, "ytick.color": MUTED,
+                         "axes.labelcolor": INK, "text.color": INK, "lines.linewidth": 2, "lines.markersize": 5, "axes.titlesize": 10,
+                         "axes.titleweight": "bold", "axes.titlelocation": "left"})
+    R = json.load(open(path))
+    refs, models = R["references"], R["models"]
+    eps = sorted(models, key=float)
+
+    def line(ax, x, y, k, **kw):
+        label, c, m, ls = STYLE[k]
+        ax.plot(x, y, color=c, marker=m, ls=ls, label=label, markeredgecolor="white", markeredgewidth=0.8, **kw)
+
+    fig = plt.figure(figsize=(16, 11), layout="constrained")
+    top, bottom = fig.subfigures(2, 1, height_ratios=[1, 1.9], hspace=0.04)
+    a, b = top.subplots(1, 2)
+
+    ge = [e for e in sorted(refs, key=float) if 0 < float(e) < 1]  # at eps = 0 all but uniform are exactly the joint
+    for k in ("proj", "adf", "naive", "uniform"):
+        line(a, [float(e) for e in ge], [refs[e][f"kl_joint_{k}"] for e in ge], k, markersize=3.5)
+    a.set(yscale="log", xlim=(0, 1), xlabel="ε", ylabel="KL(joint ‖ reference)  (nats per token)",
+          title="(a) How far each reference is from the optimum (no network)")
+
+    last = [max(models[e], key=int) for e in eps]
+    for k in STYLE:
+        line(b, [float(e) for e in eps], [models[e][s][f"model_{k}"] for e, s in zip(eps, last)], k)
+    steps = sorted({int(s) for s in last})
+    b.set(yscale="log", xlim=(0, 0.8), xlabel="ε (one trained run each)", ylabel="KL(model ‖ reference)  (nats per token)",
+          title=f"(b) The model at the last checkpoint (step {', '.join(f'{s:,}' for s in steps)})")
+    top.legend(*b.get_legend_handles_labels(), loc="outside right center", frameon=False, fontsize=9)
+
+    ncol = 5
+    nrow = -(-(len(eps) + 1) // ncol)  # one cell for the legend
+    ax = bottom.subplots(nrow, ncol, squeeze=False, sharex=True)
+    for i, cell in enumerate(ax.flat):
+        if i >= len(eps):
+            cell.axis("off")
+            continue
+        e = eps[i]
+        st = sorted(models[e], key=int)
+        for k in STYLE:
+            line(cell, [int(s) for s in st], [models[e][s][f"model_{k}"] for s in st], k, markersize=4)
+        cell.set(xscale="log", yscale="log", title=f"ε = {e}")
+        if i % ncol == 0:
+            cell.set_ylabel("KL(model ‖ reference)")
+        if i >= len(eps) - ncol:
+            cell.set_xlabel("training step")
+            cell.xaxis.set_tick_params(labelbottom=True)
+    bottom.suptitle("(c) Over training, one panel per run (each panel has its own y-axis)", x=0.005, ha="left", fontsize=10, fontweight="bold")
+    fig.suptitle(f"KL from the model's next-token prediction to each reference belief.  Eq. 33 data, {title}",
+                 x=0.005, ha="left", fontweight="bold", fontsize=11)
+    png = path[:-len(".json")] + ".png"
+    fig.savefig(png, dpi=150)
+    print("wrote", png)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--runs", default=os.path.join(A.HERE, "runs", "eq33_250k_b5000"), help="sweep folder holding eps_<e>/ runs")
@@ -99,9 +173,15 @@ if __name__ == "__main__":
     ap.add_argument("--control", help="run whose network was trained on pure noise (Eq. 33: eps = 431/432); none by default")
     ap.add_argument("--steps", type=int, nargs="+", help="checkpoints to compare (default: analyze.summary_steps)")
     ap.add_argument("--n", type=int, default=20000, help="sequences per eps")
+    ap.add_argument("--plot", action="store_true", help="draw the figure from the saved results; no computation")
     ap.add_argument("--device", default=DEV)
     args = ap.parse_args()
     DEV = args.device
+    name = os.path.basename(os.path.normpath(args.runs))
+    out = os.path.join(A.HERE, "results", f"kl_compare_{name}.json")
+    if args.plot:
+        plot(out, f"runs/{name}")
+        raise SystemExit
     runs = A.finished_runs(args.runs)
     control = args.control
     runs = {e: r for e, r in runs.items() if r != control and (not args.eps or e in args.eps)}
@@ -109,5 +189,4 @@ if __name__ == "__main__":
     th = A.Theory(DEV)
     res = {"references": part1(th, sorted(set(GRID) | {float(e) for e in runs}), args.n),
            "models": part2(th, runs, control, args.n, args.steps)}
-    name = os.path.basename(os.path.normpath(args.runs))
-    json.dump(res, open(os.path.join(A.HERE, "results", f"kl_compare_{name}.json"), "w"), indent=1)
+    json.dump(res, open(out, "w"), indent=1)

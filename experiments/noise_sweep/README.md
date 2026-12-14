@@ -61,7 +61,7 @@ different beliefs give two different predictions.
 
 | Script | Question | Output |
 |---|---|---|
-| `kl_compare.py` | KL from the model to five references: joint, projected factored (ε-dependent), ADF, ε-independent factored, uniform. | `kl_compare_<sweep>.json` |
+| `kl_compare.py` | KL from the model to five references: joint, projected factored (ε-dependent), ADF, ε-independent factored, uniform. | `kl_compare_<sweep>.json`, `.png` with `--plot` |
 | `belief_match.py` | Where the model sits between factored (0) and joint (1), measured along the joint-only correction, with a jackknife error. Includes a calibration self-test (`--selftest`). | `belief_match_<sweep>.json`, `.png` with `--plot` |
 | `theory_gap.py` | How far apart the joint and projected-factored beliefs are, as a function of ε (no network). | `theory_gap.json`, `.png` with `--plot` |
 | `geometry.py` | How the belief is stored, over training, for one run: CEV and N95, linear probes onto the factor beliefs (Fig. 2a), and vary-one PCs, N95 and R² per factor (App. H.1.1). A figure and a GIF, like bsg's. `--grid` puts the CEV panels of all runs of a sweep side by side (Fig. 12 analogue). | `<run>/geometry.npz`, `.png`, `.gif`; `<sweep>/cev_grid.png`, `.gif` |
