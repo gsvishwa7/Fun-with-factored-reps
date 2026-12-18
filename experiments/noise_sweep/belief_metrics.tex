@@ -1,0 +1,416 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,booktabs,bm,array}
+\usepackage[hidelinks]{hyperref}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\theoremstyle{remark}
+\newtheorem*{example}{Example}
+\newcommand{\eps}{\varepsilon}
+\newcommand{\X}{\mathcal X}
+\newcommand{\Z}{\mathcal Z}
+\newcommand{\one}{\mathbf 1}
+\newcommand{\ip}[2]{\left\langle #1,\,#2\right\rangle}
+\newcommand{\Own}[1]{\mathsf P_{#1}}
+\newcommand{\Lft}[1]{\mathsf R_{#1}}
+\newcommand{\pJ}{p_{\mathrm J}}
+\newcommand{\pF}{p_{\mathrm F}}
+\newcommand{\pM}{p_{\mathrm M}}
+\newcommand{\qJ}{q_{\mathrm J}}
+\newcommand{\qF}{q_{\mathrm F}}
+\newcommand{\argmin}{\operatorname*{arg\,min}}
+
+\title{Factored or joint?\\[2pt] \large Three ways to read the answer from a model's next-token predictions:\\ the metrics A, B and C}
+\author{}
+\date{16 December 2026}
+
+\begin{document}
+\maketitle
+
+\paragraph{What this note is.} The noise-sweep analyses ask whether a trained transformer's belief about the
+hidden state is the \emph{factored} one (a product over the factors) or the \emph{joint} one (the exact Bayesian
+posterior, which under the noisy channel of the paper's Eq.~33 correlates the factors). This note explains three
+metrics that answer the question from the model's predictions, what each is guaranteed to get right, and where each
+goes wrong. Metric~A is what \texttt{belief\_match.py} computes today. Metrics~B and~C were prototyped on
+15--16 December 2026 and are not yet part of \texttt{belief\_match.py}.
+
+\paragraph{Why a metric is needed at all.} The joint and factored predictions are very close: for 3Me2Bl at
+$\eps=0.5$ they differ by about $10^{-4}$ nats per token, and for 3Me by about $5\times10^{-6}$. A trained model is
+typically $2\text{--}8\times10^{-4}$ nats from \emph{both}. Comparing the model's distance to each therefore
+decides nothing. Instead, each metric isolates the one direction in which the joint prediction differs from the
+factored one, and asks how much of the model's prediction lies along it.
+
+\section{Setting and notation}
+
+\subsection{Tokens, factors and the channel}
+The process has $N$ independent factors. At each step factor $n$ emits a \emph{sub-token} $z_n$ from an alphabet
+$\Z_n$ of size $v_n$, and the \emph{token} is the tuple
+\[
+x=(z_1,\dots,z_N)\in\X=\Z_1\times\cdots\times\Z_N,\qquad V=|\X|=v_1v_2\cdots v_N .
+\]
+For 3Me, $v=(3,3,3)$ and $V=27$; for 3Me2Bl, $v=(3,3,3,4,4)$ and $V=432$. The network sees only the token. A
+\emph{context} $c=x_{1:t}$ is the sequence of tokens seen so far ($t=1,\dots,7$ in the analyses). Every prediction
+below is a distribution over the next token $x$ given $c$; we usually leave $c$ implicit.
+
+For a distribution $r$ on $\X$, its \emph{marginal} on factor $n$ is $r_n(z)=\sum_{x:\,z_n=z}r(x)$. Conversely,
+per-factor distributions $r_1,\dots,r_N$ define the \emph{product distribution}
+$\bigl(\bigotimes_n r_n\bigr)(x)=\prod_n r_n(z_n)$. We write $u$ for the uniform distribution on $\X$ and $u_n$ for the
+uniform distribution on $\Z_n$; note $u=\bigotimes_n u_n$.
+
+\paragraph{The channel.} Eq.~33 replaces the emitted token, with probability $\eps$, by one of the other $V-1$
+tokens chosen uniformly. Equivalently, the observer sees the clean token with probability $\kappa$ and otherwise a
+token drawn uniformly from all $V$ (possibly the clean one), where
+\begin{equation}\label{eq:kappa}
+\kappa=1-\frac{\eps V}{V-1}.
+\end{equation}
+We call $\kappa$ the \emph{channel strength}: $\kappa=1$ is noiseless and $\kappa=0$ is pure noise,
+$\eps=(V-1)/V$. For any distribution $q$ on $\X$ and any $\lambda\in(0,1]$ let
+\begin{equation}\label{eq:channel}
+\Phi_\lambda(q)=\lambda\,q+(1-\lambda)\,u .
+\end{equation}
+If $q$ is the law of the clean next token, $\Phi_\kappa(q)$ is the law of the observed one. Two simple facts are
+used throughout. Channels compose by multiplying strengths, and they act on each marginal in the same way:
+\begin{equation}\label{eq:facts}
+\Phi_a\bigl(\Phi_b(q)\bigr)=\Phi_{ab}(q),\qquad
+\bigl(\Phi_\lambda(q)\bigr)_n=\lambda\,q_n+(1-\lambda)\,u_n .
+\end{equation}
+The second holds because a uniform token, looked at one factor at a time, is a uniform sub-token in every factor.
+
+\subsection{Three predictions}
+We write $q$ for \emph{clean} predictions (before the channel) and $p$ for \emph{observed} ones (after it).
+\begin{itemize}
+\item \textbf{Joint} (J): $\pJ=\Phi_\kappa(\qJ)$, where $\qJ$ is the clean prediction of the exact posterior over
+the joint hidden state under Eq.~33. This is the Bayes-optimal prediction.
+\item \textbf{Factored} (F): $\qF=\bigotimes_n q_{\mathrm J,n}$, the product of the joint prediction's own marginals, and
+$\pF=\Phi_\kappa(\qF)$.
+\item \textbf{Model} (M): $\pM$, the network's softmax over the $V$ tokens (the BOS entry dropped and the rest
+renormalised).
+\end{itemize}
+
+\begin{proposition}[Predictions are faithful to beliefs]\label{prop:faithful}
+Write a belief as a state $\eta$ on the joint hidden space; its clean prediction is
+$q(x)=\eta\,\bigl(\bigotimes_nT_n^{(z_n)}\bigr)\one$ (paper, Eq.~8), with $T_n^{(z)}$ the operators of factor $n$ and
+$\one=\bigotimes_n\one_n$.
+\begin{enumerate}
+\item[(a)] The marginal $q_n$ is the prediction of the reduced state $\eta_n$ of factor $n$ (paper, Eq.~15). Hence
+$\qF$ is exactly the prediction of the paper's projected belief $\bigotimes_n\eta_n$ (Eqs.~14--15).
+\item[(b)] For the factors used here (Mess3 and Bloch Walk), the map $\eta\mapsto q$ is injective, so $\eta$ is a
+product state if and only if $q$ is a product distribution.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+(a) Summing $q$ over the sub-tokens of a factor $m\neq n$ replaces $T_m^{(z_m)}$ by $T_m=\sum_zT_m^{(z)}$, and
+$T_m\one_m=\one_m$. What remains is $\eta$ contracted with $\one_m$ for every $m\neq n$, which is the reduced state.
+(b) The map is $\bigotimes_nA_n$, where $A_n$ sends a factor-$n$ state to its sub-token distribution. Each $A_n$ has
+rank 3, equal to the state dimension, so it has a left inverse $A_n^+$. A product state maps to the product
+$\bigotimes_nA_n\eta_n$. Conversely, if $q=\bigotimes_nr_n$, then
+$\eta=\bigl(\bigotimes_nA_n^+\bigr)q=\bigotimes_nA_n^+r_n$ is a product.
+\end{proof}
+
+So ``is the belief a product?'' is the same question as ``is the clean prediction a product?'', asked context by
+context. We call a predictor \textbf{factored} if its clean prediction is a product at every context. How it computes
+the per-factor parts from the context does not matter. They may use the whole history, part of it, the other
+factors' sub-tokens (as $\qF$ does) or wrong dynamics. The product structure is about the belief at each moment, not
+about how the belief was formed.
+
+\subsection{Marginal terms and interaction terms}
+\begin{lemma}\label{lem:expand}
+For vectors $d_n$ on $\Z_n$,
+\begin{equation}\label{eq:expand}
+\bigotimes_{n=1}^{N}\bigl(u_n+d_n\bigr)=\sum_{S\subseteq\{1,\dots,N\}}d_S,\qquad
+d_S:=\Bigl(\bigotimes_{n\in S}d_n\Bigr)\otimes\Bigl(\bigotimes_{n\notin S}u_n\Bigr),
+\end{equation}
+where the factors are always taken in the order $1,\dots,N$, and $d_\varnothing=u$. If every $d_n$ sums to zero, the
+terms with $|S|=1$ carry the marginals, and every term with $|S|\ge2$ has all its marginals equal to zero. Such a
+term is a pure \emph{interaction} among the factors in $S$.
+\end{lemma}
+\begin{proof}
+Expand the product. Summing $d_S$ over the sub-tokens of any factor in $S$ gives zero. So the marginal on factor $n$
+of $d_S$ vanishes unless $S=\{n\}$, where it is $d_n$.
+\end{proof}
+
+With two factors, for example, $(u_1+d_1)\otimes(u_2+d_2)=u+d_1\otimes u_2+u_1\otimes d_2+d_1\otimes d_2$. The middle
+two terms set the marginals, and the last one is the only interaction. The lemma shows what a factored prediction
+looks like behind a channel. Take $q_n=u_n+a_n$, so $a_n=q_n-u_n$ sums to zero. Then
+\eqref{eq:channel} and \eqref{eq:expand} give
+\begin{equation}\label{eq:factored-behind-channel}
+\Phi_\lambda\Bigl(\bigotimes_nq_n\Bigr)=u+\lambda\sum_{S\neq\varnothing}a_S .
+\end{equation}
+Every term, marginal or interaction, is scaled by the same $\lambda$. This is the signature of the channel: it
+corrupts all sub-tokens at once. A product of the observed marginals would instead scale an interaction among $|S|$
+factors by $\lambda^{|S|}$.
+
+\subsection{The geometry: a Fisher inner product, the joint correction, and the factored signal}
+Log-predictions are compared with the local geometry of the KL divergence at the joint prediction. For functions
+$f(x\mid c)$ and $g(x\mid c)$, summed over the sampled contexts,
+\begin{equation}\label{eq:ip}
+\ip fg=\sum_c\sum_x\pJ(x\mid c)\,\bigl(f-\bar f\bigr)\bigl(g-\bar g\bigr),\qquad
+\bar f(c)=\sum_x\pJ(x\mid c)\,f(x\mid c),
+\end{equation}
+and $\|f\|^2=\ip ff$. The reason is that if a prediction is perturbed as $p\propto\pJ\,e^{f}$, then
+$\mathrm{KL}(\pJ\,\|\,p)\approx\tfrac12\|f\|^2$ (per context). Centring by $\bar f$ makes the inner product ignore
+constants, which normalisation removes anyway.
+
+The \textbf{joint correction} is the direction that separates the two references:
+\begin{equation}\label{eq:D}
+D=\log\pJ-\log\pF .
+\end{equation}
+The \textbf{factored signal share} measures how much of the factored prediction's departure from uniform the model
+has. It uses the same geometry, written in probabilities:
+\begin{equation}\label{eq:s}
+s=\frac{\sum_c\sum_x(\pM-u)(\pF-u)/\pJ}{\sum_c\sum_x(\pF-u)^2/\pJ}.
+\end{equation}
+A model that has learned nothing has $s\approx0$, and $\pM=\pF$ gives $s=1$. A ``faint'' copy $\pM=\Phi_w(\pF)$
+gives $s=w$ exactly.
+
+Each metric produces a coefficient $b$ of $D$ and reports the \textbf{position}
+\begin{equation}\label{eq:position}
+\theta=b/s,\qquad \theta=0\ \text{factored},\quad \theta=1\ \text{joint}.
+\end{equation}
+Dividing by $s$ means a faint joint predictor reads about 1 rather than its faintness. The position asks: of the
+factored signal the model has, how much comes with the matching joint correction?
+
+\section{Metric A: regression with nuisance directions}
+A is what \texttt{belief\_match.py} computes now. It regresses the model's log-prediction on the joint correction plus
+a set of directions that factored predictors
+might also show:
+\begin{equation}\label{eq:A}
+\log\pM\;\approx\;\beta_0\log\pF+\sum_{S:\,|S|\in\{1,2\}}\beta_S\log p_{\mathrm F,S}+b_{\mathrm A}\,D ,\qquad
+\theta_{\mathrm A}=b_{\mathrm A}/s,
+\end{equation}
+by least squares in the norm \eqref{eq:ip}. Here
+$p_{\mathrm F,S}=\Phi_\kappa\bigl((\bigotimes_{n\in S}q_{\mathrm J,n})\otimes(\bigotimes_{n\notin S}u_n)\bigr)$ is the
+factored prediction of an observer who knows only the factors in $S$. There are $N+\binom N2$ such sets: 6 for 3Me
+and 15 for 3Me2Bl.
+
+\paragraph{What the nuisance directions do.} The $\log\pF$ column absorbs overall confidence. A tempered factored
+predictor, $\log\pM=\tau\log\pF-\log Z$, lies exactly in the span (the constant $\log Z$ is removed by centring), so
+$b_{\mathrm A}=0$. A tempered joint predictor, $\tau\log\pJ=\tau\log\pF+\tau D$, gives $b_{\mathrm A}=\tau$ with
+$s\approx\tau$, hence $\theta_{\mathrm A}\approx1$. The $p_{\mathrm F,S}$ columns absorb product beliefs in which
+some factors are learned better than others.
+
+\paragraph{The blind spot.} A protects only against the factored deviations it has a column for. Consider a factored
+predictor whose log-prediction has a component outside $\mathrm{span}\{\log\pF,\log p_{\mathrm F,S}\}$. If that
+component correlates with $D$, part of it is credited to $D$. Factored predictors that form their per-factor beliefs
+differently from $\qF$ are of exactly this kind. In the tests of Table~\ref{tab:synth}, A placed them as high as:
+\begin{itemize}
+\item $0.85$ for a belief built from the last token only;
+\item $0.24$ for a belief in which older tokens fade;
+\item $0.06$ for a belief using wrong Mess3 dynamics;
+\item $0.52$ for the $\eps$-independent belief, which ignores the noise.
+\end{itemize}
+Adding columns cannot close this gap, because there are as many ways to use a history imperfectly as there are
+filters.
+
+\section{Metric B: compare the model with its own product}
+Instead of listing the ways a factored predictor can differ from $\pF$, B asks of the model's prediction itself
+whether it is a product seen through the channel. It compares $\pM$ with the product of \emph{its own} marginals.
+
+\paragraph{The own product.} Invert the channel on each marginal using \eqref{eq:facts}, multiply, and push the
+result back through the channel:
+\begin{equation}\label{eq:own}
+\Own\lambda[p]=\Phi_\lambda\Bigl(\bigotimes_n\Bigl(u_n+\frac{p_n-u_n}{\lambda}\Bigr)\Bigr),\qquad
+\Lft\lambda[p]=\log p-\log\Own\lambda[p].
+\end{equation}
+$\Lft\lambda[p]$ is the \emph{leftover}: the part of $\log p$ that the product of $p$'s own marginals does not
+explain. Metric~B uses the true channel strength $\kappa$ and asks how much of the model's leftover lies along the
+joint correction:
+\begin{equation}\label{eq:B}
+b_{\mathrm B}=\frac{\ip{\Lft\kappa[\pM]}{D}}{\ip DD},\qquad\theta_{\mathrm B}=b_{\mathrm B}/s .
+\end{equation}
+
+\begin{proposition}\label{prop:B}
+\begin{enumerate}
+\item[(a)] If $p=\Phi_\kappa\bigl(\bigotimes_nq_n\bigr)$ for any per-factor distributions $q_n$, however they were
+computed from the context, then $\Own\kappa[p]=p$ and $\Lft\kappa[p]=0$. Every factored predictor therefore has
+$\theta_{\mathrm B}=0$ exactly.
+\item[(b)] $\Own\kappa[\pJ]=\pF$, so $\Lft\kappa[\pJ]=D$ and the joint predictor has $\theta_{\mathrm B}=1$.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+(a) By \eqref{eq:facts}, $p_n=\kappa q_n+(1-\kappa)u_n$, so $u_n+(p_n-u_n)/\kappa=q_n$, and \eqref{eq:own} returns
+$\Phi_\kappa(\bigotimes_nq_n)=p$. (b) The same steps applied to $\pJ$ recover the clean marginals $q_{\mathrm J,n}$ and
+return $\Phi_\kappa(\bigotimes_nq_{\mathrm J,n})=\pF$.
+\end{proof}
+
+Part (a) is why B removes the question of how the history is used. Truncated memory, fading memory, wrong dynamics
+and ignoring the noise all produce product beliefs, so B reads 0 for every one of them. The joint correction is
+exactly the joint prediction's own leftover, so B compares like with like: the model's leftover against the joint's.
+
+\paragraph{The own product, term by term.} Apply Lemma~\ref{lem:expand} to \eqref{eq:own} with
+$d_n=(p_n-u_n)/\lambda$, and write $c_n=p_n-u_n$:
+\begin{equation}\label{eq:own-expanded}
+\Own\lambda[p]=u+\sum_{|S|=1}c_S+\sum_{|S|\ge2}\lambda^{1-|S|}c_S .
+\end{equation}
+The own product keeps $p$'s marginals and fills in the interactions that a product belief would have behind a
+channel of strength $\lambda$. The leftover compares these with $p$'s actual interactions.
+
+\paragraph{The blind spot: the wrong channel strength.} Suppose the predictor is factored but its confidence in the
+token as a whole is off: $p=\Phi_\lambda\bigl(\bigotimes_nq_n\bigr)$ with $\lambda\neq\kappa$. A partly trained,
+under-confident network, or one that uses the wrong $\eps$, behaves like this. With $a_n=q_n-u_n$,
+\eqref{eq:factored-behind-channel} and \eqref{eq:own-expanded} give
+\begin{equation}\label{eq:wrong-channel}
+p-\Own\kappa[p]=\lambda\sum_{|S|\ge2}\Bigl(1-(\lambda/\kappa)^{|S|-1}\Bigr)\,a_S .
+\end{equation}
+For $\lambda<\kappa$ (under-confident) every interaction is stronger in $p$ than in its own product, and B reports
+the excess. For $\lambda>\kappa$ the sign flips. Mixing a prediction with the uniform distribution, $\Phi_w(p)$,
+multiplies its channel strength by $w$, by \eqref{eq:facts}. A softmax temperature does approximately the same near
+uniform. As the example in the next section shows, the joint correction at the first position has exactly the
+form \eqref{eq:wrong-channel}, so B reads under-confidence as joint content. Measured: $0.06$ to $5.65$ for under-confident
+factored predictors, and $-0.34$ to $0.17$ for factored predictors that assume the wrong $\eps$
+(Table~\ref{tab:synth}).
+
+\section{Metric C: fit the channel strength}
+C removes B's blind spot by letting the channel strength be fitted, one value $\lambda$ per checkpoint, together with
+the coefficient of $D$:
+\begin{equation}\label{eq:C}
+(\hat\lambda,\,b_{\mathrm C})=\argmin_{\lambda,\,b}\ \bigl\|\Lft\lambda[\pM]-b\,D\bigr\|^2,\qquad
+\theta_{\mathrm C}=b_{\mathrm C}/s .
+\end{equation}
+For fixed $\lambda$ the best $b$ is $\ip{\Lft\lambda[\pM]}D/\ip DD$, so only a one-dimensional search over $\lambda$
+is needed.
+
+\begin{proposition}\label{prop:C}
+\begin{enumerate}
+\item[(a)] If $p=\Phi_\lambda\bigl(\bigotimes_nq_n\bigr)$ for some $\lambda\in(0,1]$, the residual in \eqref{eq:C}
+is zero at that $\lambda$ with $b=0$, so $\theta_{\mathrm C}=0$. This covers every factored predictor of
+Proposition~\ref{prop:B}, and also those with the wrong channel strength, including mixtures with the uniform
+distribution.
+\item[(b)] For the joint predictor, $(\lambda,b)=(\kappa,1)$ gives zero residual by Proposition~\ref{prop:B}(b), so
+$\theta_{\mathrm C}=1$ whenever this minimum is unique.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+(a) is Proposition~\ref{prop:B}(a) with $\kappa$ replaced by $\lambda$.
+\end{proof}
+
+\begin{example}[The first token: where joint and under-confident coincide]
+Start from the stationary state $\pi=\bigotimes_n\pi_n$; for the factors used here its prediction is uniform. The
+Eq.~33 operator for an observed token $x$ is $\kappa\,T^{(x)}+\frac{1-\kappa}V\,T$, with
+$T^{(x)}=\bigotimes_nT_n^{(z_n)}$ and $T=\bigotimes_nT_n$. Because $\pi T^{(x)}\one=1/V$ and $\pi T=\pi$, the
+posterior after one token is
+\begin{equation}\label{eq:mixture}
+\eta=\kappa\,\bigotimes_n\eta_n^{(z_n)}+(1-\kappa)\,\pi .
+\end{equation}
+With probability $\kappa$ the token was clean and every factor moved; with probability $1-\kappa$ it was noise and
+none did. This is a correlated, non-product belief, the cross-factor correlation of Eq.~33 in its simplest form. Let
+$y_n$ be the prediction of $\eta_n^{(z_n)}$. The clean prediction is $\kappa\bigotimes_ny_n+(1-\kappa)u$, and by
+\eqref{eq:facts}
+\begin{equation}\label{eq:first-token}
+\pJ=\Phi_\kappa\Bigl(\Phi_\kappa\Bigl(\bigotimes_ny_n\Bigr)\Bigr)=\Phi_{\kappa^2}\Bigl(\bigotimes_ny_n\Bigr).
+\end{equation}
+\end{example}
+
+So after one token the joint prediction is \emph{exactly} a factored prediction behind a channel of strength
+$\kappa^2$. ``Unsure whether the token was noise'' (joint) and ``too little confidence in tokens'' (factored, wrong
+$\lambda$) give the same prediction. By Proposition~\ref{prop:B}(b), the joint correction at this position is
+$D=\Lft\kappa[\pJ]$, which by \eqref{eq:wrong-channel} with $\lambda=\kappa^2$ is exactly the leftover of an
+under-confident factored predictor. B counts all of this structure as joint. C attributes all of it to
+the channel. A predictor that sees only the last token produces \eqref{eq:first-token} at every position, and C fits
+$\hat\lambda=\kappa^2$ and reads exactly $0$; measured, $\hat\lambda/\kappa$ equals $\kappa$ to three digits for both
+processes. The part of the joint correction that builds up over several tokens cannot be imitated by a single
+$\lambda$, and C does see it.
+
+\paragraph{A second weakness: noise.} $\hat\lambda$ is fitted to the same data as $b_{\mathrm C}$. Random error in the
+model's prediction has interaction-like components, which the fit can partly absorb by moving $\lambda$, and this
+biases $b_{\mathrm C}$. With a $0.01$ random error in the log-probabilities, the bias reached $0.21$ where $D$ is
+small (3Me at $\eps=0.75$). A showed no bias from the same error.
+
+\section{What each metric can and cannot see}
+Table~\ref{tab:synth} collects the tests on artificial predictors whose answer is known. Each was evaluated on
+8{,}000 sequences of 7 tokens, for both processes at $\eps\in\{0.1,0.5,0.75\}$; the table gives the range over these
+six cases.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{6.4cm}cccc}
+\toprule
+Predictor & should read & A & B & C\\
+\midrule
+Factored, any use of history: last $k$ tokens ($k=1$--$6$), fading memory, wrong Mess3 dynamics,
+$\eps$-independent & 0 & $-0.07$ to $0.85$ & 0 & 0\\
+Factored, wrong channel strength: tempered, mixed with uniform, wrong $\eps$ & 0 & $-0.02$ to $0.25$ &
+$-0.34$ to $5.65$ & $0.00$ to $0.01$\\
+Factored, under-confident plus random error & 0 & $0.00$ to $0.04$ & $0.17$ to $0.54$ & $-0.01$ to $0.21$\\
+\midrule
+Joint, exact & 1 & $0.99$ to $1.01$ & $0.99$ to $1.01$ & $0.99$ to $1.01$\\
+Joint, wrong channel strength & 1 & $0.81$ to $1.21$ & $0.44$ to $6.73$ & $0.76$ to $1.19$\\
+Joint, last token only & 1 & $0.10$ to $1.80$ & $0.36$ to $1.25$ & $0.00$\\
+Joint, last 2--3 tokens & 1 & $0.15$ to $1.17$ & $0.49$ to $1.06$ & $0.20$ to $1.05$\\
+Joint, fading memory & 1 & $0.66$ to $1.30$ & $0.92$ to $1.17$ & $0.75$ to $1.11$\\
+Joint, wrong Mess3 dynamics & below 1 & $0.32$ to $0.95$ & $0.30$ to $0.94$ & $0.13$ to $0.84$\\
+\midrule
+Half-way, $\sqrt{\pF\pJ}$ or $\tfrac12(\pF+\pJ)$ & 0.5 & $0.50$ & $0.50$ & $0.50$\\
+\bottomrule
+\end{tabular}
+\caption{Positions $\theta$ of artificial predictors. ``0'' means $|\theta|<0.005$. Fading memory mixes the belief
+with the stationary state (weight $0.3$) before each token, so every token's influence decays with its age.}
+\label{tab:synth}
+\end{table}
+
+In short:
+\begin{itemize}
+\item \textbf{A} is right about confidence and wrong about history.
+\item \textbf{B} is exactly right about history and wrong about confidence.
+\item \textbf{C} is right about both for factored predictors. However, it cannot see the part of the joint
+correction that a change of channel strength can imitate, and its fitted $\lambda$ makes it sensitive to noise.
+\end{itemize}
+All three measure alignment with the Bayes-correct correction $D$, not cross-factor correlation of any kind. A joint
+predictor with the wrong dynamics has differently shaped correlations and reads below 1 under every metric.
+
+\paragraph{A caution that applies to all three.} Each $b$ is a ratio with $\|D\|^2$ in the denominator. Any
+systematic non-product error $E$ in the model adds $\ip ED/\|D\|^2$ to it. That term grows as $\|D\|$ shrinks, and
+the standard errors, which reflect only the sampling of contexts, do not include it. A position is therefore
+trustworthy only when the model's non-product error is small compared with $\|D\|$, or unrelated to $D$. For 3Me,
+$\|D\|^2$ is 20 to 60 times smaller than for 3Me2Bl at the same $\eps$.
+
+\section{On the trained 3Me2Bl models}
+Table~\ref{tab:3Me2Bl} gives the three positions after 250{,}000 training steps, on the same data as
+\texttt{belief\_match} (whose A values it reproduces exactly).
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lccccccccc}
+\toprule
+$\eps$ & 0.02 & 0.1 & 0.2 & 0.25 & 0.4 & 0.5 & 0.6 & 0.7 & 0.75\\
+\midrule
+$\theta_{\mathrm A}$ & 0.22 & 0.65 & 0.65 & 0.65 & 0.72 & 0.65 & 0.64 & 0.68 & 0.28\\
+$\theta_{\mathrm B}$ & 0.24 & 0.76 & 0.81 & 0.84 & 0.88 & 0.86 & 0.81 & 0.69 & 0.39\\
+$\theta_{\mathrm C}$ & 0.33 & 0.71 & 0.69 & 0.68 & 0.73 & 0.68 & 0.65 & 0.64 & 0.41\\
+$\hat\lambda/\kappa$ & 1.01 & 0.99 & 0.97 & 0.95 & 0.91 & 0.85 & 0.81 & 0.90 & 1.09\\
+$s$ & 1.00 & 0.99 & 0.99 & 0.99 & 0.99 & 0.99 & 0.99 & 0.99 & 0.98\\
+\bottomrule
+\end{tabular}
+\caption{3Me2Bl at the last checkpoint (step 249{,}999); 50{,}000 sequences per $\eps$. Standard errors (sampling
+only) are about 0.002 or less.}
+\label{tab:3Me2Bl}
+\end{table}
+
+\begin{itemize}
+\item \textbf{History is not the explanation.} B and C cannot be fooled by any use of the history. B reads as high as
+A or higher at every $\eps$, and so does C except at $\eps=0.7$ ($0.64$ against $0.68$).
+\item \textbf{B and C differ by the structure a change of channel strength can produce.} B counts all of it as joint
+and C counts none. Where they agree to within $0.05$ ($\eps=0.1$, $0.7$, $0.75$), the reading does not depend on how
+that structure is attributed.
+\item \textbf{Early training is unreliable for every metric.} Up to about 20{,}000 steps the models are over-confident
+in the token as a whole ($\hat\lambda/\kappa$ mostly between $1.05$ and $1.6$). B then goes negative, as the sign flip
+in \eqref{eq:wrong-channel} suggests for $\lambda>\kappa$. At $\eps\ge0.7$, C's fitted $\lambda$ reaches the edge of
+its search range.
+\end{itemize}
+
+\section{How the numbers are computed}
+For each $\eps$, 50{,}000 sequences of 7 tokens are sampled from Eq.~33. The predictions after tokens 1 to 7 are
+350{,}000 contexts, and the sums in \eqref{eq:ip} and \eqref{eq:s} run over all of them. Standard errors come from a
+jackknife over 25 chunks of 2{,}000 sequences.
+\begin{itemize}
+\item \textbf{A} accumulates the normal equations of \eqref{eq:A} chunk by chunk.
+\item \textbf{B and C} accumulate $\|\Lft\lambda[\pM]\|^2$, $\ip{\Lft\lambda[\pM]}D$ and $\|D\|^2$ for each $\lambda$
+on a grid: $\lambda/\kappa$ takes 121 log-spaced values from $0.05$ to $\min(2,1/\kappa)$. $\hat\lambda$ is the grid
+minimum refined by a parabola, and a minimum on the edge of the grid is flagged.
+\end{itemize}
+Equation~\eqref{eq:own-expanded} makes each $\lambda$ cheap: the interaction terms $c_S$, grouped by $|S|$, are
+computed once per context, and each $\lambda$ only reweights them.
+
+\end{document}

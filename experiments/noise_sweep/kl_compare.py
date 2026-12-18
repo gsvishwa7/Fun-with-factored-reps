@@ -1,7 +1,10 @@
-"""Plain KL comparison of the model's prediction with five reference beliefs (Eq. 33 data).
+"""Plain KL comparison of the model's prediction with six reference beliefs (Eq. 33 data).
 
-    python kl_compare.py --runs runs/eq33_250k_b5000   # -> results/kl_compare_eq33_250k_b5000.json
-    python kl_compare.py --plot                        # figure (.png next to the .json) from saved results
+    python kl_compare.py --runs 3Me2Bl/runs/eq33_250k_b5000          # -> 3Me2Bl/results/kl_compare_eq33_250k_b5000.json
+    python kl_compare.py --runs 3Me2Bl/runs/eq33_250k_b5000 --plot   # figure (.png next to the .json) from saved results
+    python kl_compare.py --process 3Me --part1                       # only part 1 (no network) -> 3Me/results/kl_references.json
+
+The process is read from the runs' saved Hydra configs (analyze.Theory.of_runs).
 
 References, all compared as next-token distributions on the noisy tokens the model sees:
   joint      exact Bayesian belief under Eq. 33 (the optimum; depends on eps)
@@ -11,7 +14,10 @@ References, all compared as next-token distributions on the noisy tokens the mod
   naive      eps-independent factored belief: each factor updated with its own sub-token of the observed token,
              using the noise-free operators, as if no token were ever corrupted (the repo's update rule).
              Its prediction is passed through the Eq. 33 channel (analyze.channel).
-  uniform    1 / V for every token
+  last_token exact prediction from the latest token alone: the initial (stationary) belief updated on that one token
+             with the Eq. 33 update, as bsg's `last_token` reference (a joint belief, with no memory of earlier tokens)
+  uniform    1 / V for every token (V = 432 for 3Me2Bl, 27 for 3Me); here also bsg's `unigram`, since every token is
+             equally frequent
 
 Part 1 (no network): how far each reference is from the joint optimum, across eps (a fixed grid plus the runs' eps).
 Part 2: KL(model || reference) for every finished run of the sweep, at the summary checkpoints (analyze.summary_steps:
@@ -32,7 +38,7 @@ GRID = (0.0, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95)
 
 
 def references(th, x, eps):
-    """joint, proj, adf, naive and uniform next-token predictions [B, L, V] after each observed token."""
+    """joint, proj, adf, naive, last_token and uniform next-token predictions [B, L, V] after each observed token."""
     b, L = x.shape
     pj, pf = th.references("eq33", x, eps)
     st = [i.expand(b, -1) for i in th.init]
@@ -41,8 +47,9 @@ def references(th, x, eps):
         st = th.step_factor(st, th.decode(x[:, l]))
         naive.append(A.blur(th.product_out(st), eps))
     pn = torch.stack(naive, 1)
-    return {"joint": pj, "proj": pf, "adf": th.adf(x, eps), "naive": pn / pn.sum(-1, keepdim=True),
-            "uniform": torch.full_like(pj, 1 / A.NV)}
+    last = th.references("eq33", x.reshape(-1, 1), eps)[0][:, 0].reshape(b, L, -1)  # each token as a 1-token sequence
+    return {"joint": pj, "proj": pf, "adf": th.adf(x, eps), "naive": pn / pn.sum(-1, keepdim=True), "last_token": last,
+            "uniform": torch.full_like(pj, 1 / th.NV)}
 
 
 def kl(p, q):
@@ -55,14 +62,15 @@ def part1(th, eps_list, n):
         gen = torch.Generator(device=DEV).manual_seed(3)
         R = references(th, th.sample("eq33", n, 7, eps, gen), eps)
         assert all(torch.isfinite(v).all() for v in R.values())
-        r = out[str(eps)] = {f"kl_joint_{k}": kl(R["joint"], R[k]) for k in ("proj", "adf", "naive", "uniform")}
+        r = out[str(eps)] = {f"kl_joint_{k}": kl(R["joint"], R[k]) for k in ("proj", "adf", "naive", "last_token", "uniform")}
         print(f"eps={eps:<5} KL(joint||proj)={r['kl_joint_proj']:.2e}  KL(joint||adf)={r['kl_joint_adf']:.2e}  "
-              f"KL(joint||naive)={r['kl_joint_naive']:.2e}  KL(joint||uniform)={r['kl_joint_uniform']:.2e}", flush=True)
+              f"KL(joint||naive)={r['kl_joint_naive']:.2e}  KL(joint||last_token)={r['kl_joint_last_token']:.2e}  "
+              f"KL(joint||uniform)={r['kl_joint_uniform']:.2e}", flush=True)
     return out
 
 
 def part2(th, runs, control, n, steps=None):
-    model = A.build_model(DEV)
+    model = A.build_model(DEV, th.NV)
     ctl_steps = set(A.checkpoint_steps(control)) if control else set()
     out = {}
     for e, run in runs.items():
@@ -70,12 +78,12 @@ def part2(th, runs, control, n, steps=None):
         gen = torch.Generator(device=DEV).manual_seed(11)
         x = th.sample("eq33", n, 7, eps, gen)
         R = references(th, x, eps)
-        inp = torch.cat([torch.full((n, 1), A.NV, device=DEV), x], 1)
+        inp = torch.cat([torch.full((n, 1), th.NV, device=DEV), x], 1)  # BOS = token NV
 
         def pred(r, s):
             model.load_state_dict(torch.load(os.path.join(r, "checkpoints", str(s), "model.pt"), map_location=DEV, weights_only=True))
             with torch.no_grad():
-                p = torch.cat([model(c)[:, 1:].double().softmax(-1)[..., :A.NV] for c in inp.split(2000)])
+                p = torch.cat([model(c)[:, 1:].double().softmax(-1)[..., :th.NV] for c in inp.split(2000)])
             return p / p.sum(-1, keepdim=True)
 
         out[e] = {}
@@ -89,7 +97,8 @@ def part2(th, runs, control, n, steps=None):
             out[e][str(s)] = row
             ctl = f" | noise net: uniform={row['noise_net_uniform']:.2e}" if "noise_net_uniform" in row else ""
             print(f"eps={e} step={s:6d}  KL(model||·): joint={row['model_joint']:.2e} proj={row['model_proj']:.2e} adf={row['model_adf']:.2e} "
-                  f"naive={row['model_naive']:.2e} uniform={row['model_uniform']:.2e}{ctl}", flush=True)
+                  f"naive={row['model_naive']:.2e} last_token={row['model_last_token']:.2e} uniform={row['model_uniform']:.2e}{ctl}",
+                  flush=True)
     return out
 
 
@@ -99,6 +108,7 @@ STYLE = {
     "proj": ("proj: product of the joint's marginals", "#f47230", "s", "-"),
     "adf": ("ADF: re-factorized after every token", "#00b894", "^", "-"),
     "naive": ("ε-independent factored", "#f2a600", "D", "-"),
+    "last_token": ("last token only (exact)", "#ee7fac", "v", "-"),
     "uniform": ("uniform", "#8c8c8c", None, "--"),
 }
 
@@ -128,13 +138,15 @@ def plot(path, title):
     a, b = top.subplots(1, 2)
 
     ge = [e for e in sorted(refs, key=float) if 0 < float(e) < 1]  # at eps = 0 all but uniform are exactly the joint
-    for k in ("proj", "adf", "naive", "uniform"):
+    have = lambda d, key: all(key in d[x] for x in d)  # results saved before a reference was added lack it
+    for k in [k for k in STYLE if k != "joint" and have(refs, f"kl_joint_{k}")]:
         line(a, [float(e) for e in ge], [refs[e][f"kl_joint_{k}"] for e in ge], k, markersize=3.5)
     a.set(yscale="log", xlim=(0, 1), xlabel="ε", ylabel="KL(joint ‖ reference)  (nats per token)",
           title="(a) How far each reference is from the optimum (no network)")
 
     last = [max(models[e], key=int) for e in eps]
-    for k in STYLE:
+    keys = [k for k in STYLE if all(have(models[e], f"model_{k}") for e in eps)]
+    for k in keys:
         line(b, [float(e) for e in eps], [models[e][s][f"model_{k}"] for e, s in zip(eps, last)], k)
     steps = sorted({int(s) for s in last})
     b.set(yscale="log", xlim=(0, 0.8), xlabel="ε (one trained run each)", ylabel="KL(model ‖ reference)  (nats per token)",
@@ -150,7 +162,7 @@ def plot(path, title):
             continue
         e = eps[i]
         st = sorted(models[e], key=int)
-        for k in STYLE:
+        for k in keys:
             line(cell, [int(s) for s in st], [models[e][s][f"model_{k}"] for s in st], k, markersize=4)
         cell.set(xscale="log", yscale="log", title=f"ε = {e}")
         if i % ncol == 0:
@@ -168,25 +180,40 @@ def plot(path, title):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--runs", default=os.path.join(A.HERE, "runs", "eq33_250k_b5000"), help="sweep folder holding eps_<e>/ runs")
+    ap.add_argument("--runs", help="sweep folder <process>/runs/<sweep> holding eps_<e>/ runs")
+    ap.add_argument("--process", choices=sorted(A.PROCESSES), help="with --part1 and no --runs: the process")
+    ap.add_argument("--part1", action="store_true", help="only part 1 (no network): the references across eps")
     ap.add_argument("--eps", nargs="+", help="only these runs (default: every finished run except the control)")
-    ap.add_argument("--control", help="run whose network was trained on pure noise (Eq. 33: eps = 431/432); none by default")
+    ap.add_argument("--control", help="run whose network was trained on pure noise (Eq. 33: eps = (V-1)/V); none by default")
     ap.add_argument("--steps", type=int, nargs="+", help="checkpoints to compare (default: analyze.summary_steps)")
     ap.add_argument("--n", type=int, default=20000, help="sequences per eps")
     ap.add_argument("--plot", action="store_true", help="draw the figure from the saved results; no computation")
     ap.add_argument("--device", default=DEV)
     args = ap.parse_args()
     DEV = args.device
+    if args.part1:
+        if not (args.runs or args.process):
+            ap.error("--part1 needs --runs or --process")
+        th = A.Theory.of_runs(DEV, args.runs) if args.runs else A.Theory(DEV, name=args.process)
+        out = os.path.join(A.HERE, th.name, "results", "kl_references.json")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        from sweep import EPS  # the grid plus the sweep's default eps
+        json.dump({"references": part1(th, sorted(set(GRID) | {float(e) for e in EPS}), args.n)}, open(out, "w"), indent=1)
+        print("wrote", out)
+        raise SystemExit
+    if not args.runs:
+        ap.error("--runs is required")
     name = os.path.basename(os.path.normpath(args.runs))
-    out = os.path.join(A.HERE, "results", f"kl_compare_{name}.json")
+    out = os.path.join(A.results_dir(args.runs), f"kl_compare_{name}.json")
     if args.plot:
-        plot(out, f"runs/{name}")
+        plot(out, A.process_name(A.sweep_spec(args.runs)) + f"/runs/{name}")
         raise SystemExit
     runs = A.finished_runs(args.runs)
     control = args.control
     runs = {e: r for e, r in runs.items() if r != control and (not args.eps or e in args.eps)}
     print(f"runs: {list(runs)}; control: {control}", flush=True)
-    th = A.Theory(DEV)
+    th = A.Theory.of_runs(DEV, args.runs)
+    print(f"process {th.name}: {th.n} factors, {th.NV} tokens", flush=True)
     res = {"references": part1(th, sorted(set(GRID) | {float(e) for e in runs}), args.n),
            "models": part2(th, runs, control, args.n, args.steps)}
     json.dump(res, open(out, "w"), indent=1)

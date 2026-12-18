@@ -1,5 +1,5 @@
 # Large training artifacts (model checkpoints, Hydra outputs)
-experiments/noise_sweep/runs/
+experiments/noise_sweep/*/runs/
 experiments/training/outputs/
 
 # Python and packaging byproducts

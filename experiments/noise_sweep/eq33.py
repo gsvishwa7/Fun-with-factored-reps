@@ -4,10 +4,11 @@ The published FactoredGenerativeProcess samples a noisy token and then updates t
 noisy token. Eq. 33 instead corrupts only the observation: the factors evolve with the clean token.
 Here the clean factors are simulated and each emitted token is replaced, with probability eps, by a uniformly
 random OTHER token, exactly as Eq. 33 is printed (and as in bsg). The repo's blur matrix instead allows the
-replacement to be the same token; that channel is Eq. 33 with eps rescaled by 431/432.
-Pure noise is eps = 431/432; at eps = 1 the observed token is never the clean one.
+replacement to be the same token; that channel is Eq. 33 with eps rescaled by (V - 1) / V.
+Pure noise is eps = (V - 1) / V (V = 432 joint tokens for the paper's five factors, 27 for three Mess3); at eps = 1
+the observed token is never the clean one. Any number of independent factors works (the spec decides).
 
-Runs trained before this change used the any-token channel: such a run at eps is Eq. 33 at eps * 431/432.
+Runs trained before this change used the any-token channel: such a run at eps is Eq. 33 at eps * (V - 1) / V.
 
 States returned when return_all_states=True are the marginals of the exact joint Bayesian posterior given the
 NOISY tokens (the observer's beliefs), not the hidden clean states, because run.py uses them as regression
@@ -40,7 +41,7 @@ class Eq33Process(FactoredGenerativeProcess):
         return math.prod(t.shape[1] for t in self.transition_matrices)  # static, so usable while tracing
 
     def _filter(self, tokens):
-        """Marginals of the exact joint posterior before each token (joint state kept as a 5-way tensor)."""
+        """Marginals of the exact joint posterior before each token (joint state kept as an n-way tensor)."""
         n = len(self.initial_states)
         ones = [self._one(i) for i in range(n)]
         net = [self.transition_matrices[i][0].sum(0) for i in range(n)]

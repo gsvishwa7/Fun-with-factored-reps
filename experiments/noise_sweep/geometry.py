@@ -1,7 +1,7 @@
 """Belief geometry over training for runs of the noise sweep, from their saved weight checkpoints: the analogue of
 bsg's pca_geometry figure and GIF (Shai et al. 2026, Figs. 2, 3, 12 and 14; App. E-H).
 
-    python geometry.py RUN [RUN ...]             # compute (GPU) and draw, e.g. runs/eq33_250k_b5000/eps_0.5
+    python geometry.py RUN [RUN ...]             # compute (GPU) and draw, e.g. 3Me2Bl/runs/eq33_250k_b5000/eps_0.5
     python geometry.py RUN --plot                # redraw from RUN/geometry.npz; no computation
     python geometry.py RUN --steps 0 2000 9999   # only these checkpoints (a quick test)
     python geometry.py RUN RUN ... --grid        # CEV panels of several computed runs side by side (Fig. 12 analogue,
@@ -10,7 +10,7 @@ bsg's pca_geometry figure and GIF (Shai et al. 2026, Figs. 2, 3, 12 and 14; App.
 At every checkpoint, on the residual stream after the last block and before the final LayerNorm (blocks.3.hook_resid_post,
 the paper's L3.resid.post), at positions 1-7 (the BOS position dropped, App. E-F):
   spectrum  eigenvalues of the activation covariance on the evaluation set: CEV(k) and n95 (App. F)
-  probe     one affine least-squares map from the activations to all five factor beliefs at once (App. G.4), fit on 80% of
+  probe     one affine least-squares map from the activations to all factor beliefs at once (App. G.4), fit on 80% of
             the sequences; held-out R^2 per factor, and held-out predictions for drawing (Fig. 2a)
   vary-one  App. H.1.1, with the settings of the paper's code (figure_generation/orthogonality/vary_one_functions.py):
             per factor, 10 configurations x 200 sequences in which only that factor's clean sub-token sequence varies
@@ -23,6 +23,8 @@ published channel), sampled once with a fixed seed. Factor beliefs: the exact po
 per-factor beliefs (repo, where they are exact). Theory curves: PCA of the same rows of the exact beliefs, with the factor
 marginals concatenated ("factored", direct sum) and the exact joint belief ("joint", tensor product). For eq33 at eps > 0
 these are the eps-dependent beliefs, not the eps-independent ones behind the paper's dashed lines.
+The process (its factors, vocabulary and BOS token) is read from the run's saved Hydra config: one row of scatter
+panels per factor, Mess3 factors in their simplex, Bloch Walk factors in their disc.
 
 Outputs in RUN: geometry.npz (everything computed), geometry.png (last checkpoint), geometry.gif (a frame per checkpoint).
 With --grid: cev_grid.png and cev_grid.gif in the runs' common folder (one frame per checkpoint, every run on the same
@@ -46,6 +48,7 @@ N_PLOT = 3000
 RIDGE = 1e-8
 COLORS = ["#2c0594", "#8b0aa5", "#db5c68", "#f48849", "#f0c929"]
 THEORY = "#d1495b"
+OLD_TYPES = ["hmm"] * 3 + ["ghmm"] * 2  # geometry.npz files written before the process was saved in them are 3Me2Bl
 OUT_NPZ, OUT_PNG, OUT_GIF = "geometry.npz", "geometry.png", "geometry.gif"
 GRID_PNG, GRID_GIF = "cev_grid.png", "cev_grid.gif"
 
@@ -58,7 +61,8 @@ def run_info(run):
 
 
 def beliefs(th, data, x, eps):
-    """Factor beliefs [n, L, 15] (the five 3-vectors concatenated) and joint beliefs [n, L, 243] after 1..L tokens."""
+    """Factor beliefs [n, L, sum d] (the factor states concatenated: 15 for 3Me2Bl, 9 for 3Me) and joint beliefs
+    [n, L, prod d] (243 or 27) after 1..L tokens."""
     n = len(x)
     onej = th.kron([o[None] for o in th.one])[0]
     st = [i.expand(n, -1) for i in th.init]
@@ -95,17 +99,14 @@ def vary_one_inputs(th, f):
     for c in range(N_CONF):
         gen = torch.Generator(device=DEV).manual_seed(10_000 + 100 * f + c)
         subs = [sample_factor(th, n, N_REP, L, gen) if n == f else sample_factor(th, n, 1, L, gen).expand(N_REP, -1)
-                for n in range(5)]
-        x = subs[0]
-        for n in range(1, 5):
-            x = x * A.V_SIZES[n] + subs[n]
-        xs.append(x)
+                for n in range(th.n)]
+        xs.append(th.encode(subs))
     return torch.stack(xs)
 
 
-def activations(model, x):
+def activations(model, x, bos):
     """Residual stream [n, L, d] after 1..L tokens (BOS position dropped)."""
-    inp = torch.cat([torch.full((len(x), 1), A.NV, device=DEV), x], 1)
+    inp = torch.cat([torch.full((len(x), 1), bos, device=DEV), x], 1)
     out = []
     with torch.no_grad():
         for c in inp.split(4096):
@@ -146,8 +147,10 @@ def vary_centre(a):
 
 def compute(run, steps=None):
     eps, data = run_info(run)
-    th = A.Theory(DEV)
-    model = A.build_model(DEV)
+    th = A.Theory.of_runs(DEV, run)
+    model = A.build_model(DEV, th.NV)
+    act = lambda x: activations(model, x, th.NV)  # BOS = token NV
+    sl = th.slices
     ck = os.path.join(run, "checkpoints")
     all_steps = sorted(int(s) for s in os.listdir(ck) if s.isdigit())
     steps = all_steps if steps is None else [s for s in all_steps if s in steps]
@@ -162,9 +165,9 @@ def compute(run, steps=None):
     th_fac, _ = eig(F.flatten(0, 1))
     th_joint, _ = eig(J.flatten(0, 1))
 
-    xv = [vary_one_inputs(th, f) for f in range(5)]
+    xv = [vary_one_inputs(th, f) for f in range(th.n)]
     tv_fac, tv_joint = [], []
-    for f in range(5):
+    for f in range(th.n):
         Fv, Jv = beliefs(th, data, xv[f].flatten(0, 1), eps)
         tv_fac.append(n95(eig(vary_centre(Fv.reshape(N_CONF, N_REP, L, -1)).flatten(0, 2), True)[0]))
         tv_joint.append(n95(eig(vary_centre(Jv.reshape(N_CONF, N_REP, L, -1)).flatten(0, 2), True)[0]))
@@ -173,31 +176,31 @@ def compute(run, steps=None):
     res = {k: [] for k in keys}
     for s in steps:
         model.load_state_dict(torch.load(os.path.join(ck, str(s), "model.pt"), map_location=DEV, weights_only=True))
-        a = activations(model, x)
+        a = act(x)
         ev, _ = eig(a.flatten(0, 1))
         atr, ate = a[tr].flatten(0, 1), a[te].flatten(0, 1)
         W, b = fit_affine(atr, Ftr)
         pred = ate @ W + b
         res["eig"].append(ev.cpu().numpy())
-        res["probe_r2"].append([r2(Fte[:, 3 * f:3 * f + 3], pred[:, 3 * f:3 * f + 3]) for f in range(5)])
+        res["probe_r2"].append([r2(Fte[:, sl[f]], pred[:, sl[f]]) for f in range(th.n)])
         res["probe_pred"].append(pred[plot].cpu().numpy().astype(np.float16))
         vn, vw, vr, vp = [], [], [], []
-        for f in range(5):
-            av = vary_centre(activations(model, xv[f].flatten(0, 1)).reshape(N_CONF, N_REP, L, -1))
+        for f in range(th.n):
+            av = vary_centre(act(xv[f].flatten(0, 1)).reshape(N_CONF, N_REP, L, -1))
             evv, V = eig(av.flatten(0, 2), True)
             vn.append(n95(evv))
             vw.append(float(np.median([n95(eig(av[c].flatten(0, 1), True)[0]) for c in range(N_CONF)])))
             P2 = V[:, :2]
-            W2, b2 = fit_affine(atr @ P2, Ftr[:, 3 * f:3 * f + 3])
+            W2, b2 = fit_affine(atr @ P2, Ftr[:, sl[f]])
             p2 = ate @ P2 @ W2 + b2
-            vr.append(r2(Fte[:, 3 * f:3 * f + 3], p2))
+            vr.append(r2(Fte[:, sl[f]], p2))
             vp.append(p2[plot].cpu().numpy().astype(np.float16))
         res["vary_n95"].append(vn), res["vary_within"].append(vw), res["vary_r2"].append(vr), res["vary_pred"].append(vp)
         print(f"{run} step {s:6d}: n95={n95(ev):3d}  probe R2 " + " ".join(f"{v:.3f}" for v in res["probe_r2"][-1])
               + "  vary-one n95 " + " ".join(map(str, vn)) + "  vary-one R2 " + " ".join(f"{v:.2f}" for v in vr), flush=True)
 
     out = {k: np.asarray(v) for k, v in res.items()}
-    out.update(steps=np.asarray(steps), eps=eps, data=data, true_plot=Fte[plot].cpu().numpy(),
+    out.update(steps=np.asarray(steps), eps=eps, data=data, process=th.name, types=np.asarray(th.types), true_plot=Fte[plot].cpu().numpy(),
                theory_factored=th_fac.cpu().numpy(), theory_joint=th_joint.cpu().numpy(),
                theory_vary_factored_n95=np.asarray(tv_fac), theory_vary_joint_n95=np.asarray(tv_joint))
     np.savez_compressed(os.path.join(run, OUT_NPZ), **out)
@@ -205,10 +208,15 @@ def compute(run, steps=None):
 
 
 # --------------------------------------------------------------------------------------------------------------- draw
-def xy(b, f):
-    """2D drawing coordinates of factor beliefs b [..., 3]: Mess3 in its simplex, Bloch Walk as the disc (a, b) / 3."""
+def types_of(d):
+    """Component type of every factor (hmm: Mess3, ghmm: Bloch Walk) of a geometry.npz."""
+    return [str(t) for t in d["types"]] if "types" in d else OLD_TYPES
+
+
+def xy(b, kind):
+    """2D drawing coordinates of factor beliefs b [..., 3]: Mess3 (hmm) in its simplex, Bloch Walk (ghmm) as the disc (a, b) / 3."""
     b = np.asarray(b, dtype=np.float64)
-    if f < 3:
+    if kind == "hmm":
         return np.stack([b[..., 1] + 0.5 * b[..., 2], np.sqrt(3) / 2 * b[..., 2]], -1)
     return b[..., 1:3]
 
@@ -239,9 +247,15 @@ def draw_cev(ax, d, i, norm, cmap, fontsize=9):
         c = cev(ev)
         ax.plot(np.arange(len(c)), c, "--", color=THEORY, lw=1.4)
         k = n95(torch.as_tensor(ev))
-        at = k + 1.5 if name == "Factored" else 46
+        xmax = cev_xmax(d)
+        at = k + 1.5 if name == "Factored" else 0.72 * xmax
         ax.text(at, c[min(int(at), len(c) - 1)] - 0.09, f"{name} ({k})", color=THEORY, fontsize=fontsize)
-    ax.set_xlim(0, 64), ax.set_ylim(0, 1.02)
+    ax.set_xlim(0, cev_xmax(d)), ax.set_ylim(0, 1.02)
+
+
+def cev_xmax(d):
+    """Dimensions shown on a CEV axis: 64, or fewer if the joint belief has fewer dimensions (27 for 3Me -> 32)."""
+    return min(64, len(d["theory_joint"]) + 5)
 
 
 def draw(d, run, i, fig=None, label=None):
@@ -254,18 +268,20 @@ def draw(d, run, i, fig=None, label=None):
     if fig is None:
         fig = plt.figure(figsize=(17, 10))
     fig.clf()
-    gs = fig.add_gridspec(5, 6, width_ratios=[0.25, 1, 1, 1, 0.12, 4.2], hspace=0.35, wspace=0.08, left=0.02, right=0.98, top=0.9, bottom=0.07)
+    types = types_of(d)
+    nf = len(types)
+    gs = fig.add_gridspec(nf, 6, width_ratios=[0.25, 1, 1, 1, 0.12, 4.2], hspace=0.35, wspace=0.08, left=0.02, right=0.98, top=0.9, bottom=0.07)
     true = d["true_plot"]
-    for f in range(5):
-        t = xy(true[:, 3 * f:3 * f + 3], f)
+    for f in range(nf):  # every factor's belief is a 3-vector (Mess3 and Bloch Walk alike), so factor f is columns 3f..3f+2
+        t = xy(true[:, 3 * f:3 * f + 3], types[f])
         lo, hi = t.min(0), t.max(0)
         pad = 0.15 * (hi - lo)
         fig.add_subplot(gs[f, 0]).axis("off")
         fig.axes[-1].text(0.5, 0.5, f"$F_{f}$", fontsize=14, ha="center", va="center")
         for col, (pts, note) in enumerate((
                 (t, None),
-                (xy(d["probe_pred"][i][:, 3 * f:3 * f + 3], f), f"held-out R² {d['probe_r2'][i][f]:.3f}"),
-                (xy(d["vary_pred"][i][f], f), f"R² {d['vary_r2'][i][f]:.3f}, vary-one n95 {int(d['vary_n95'][i][f])}"))):
+                (xy(d["probe_pred"][i][:, 3 * f:3 * f + 3], types[f]), f"held-out R² {d['probe_r2'][i][f]:.3f}"),
+                (xy(d["vary_pred"][i][f], types[f]), f"R² {d['vary_r2'][i][f]:.3f}, vary-one n95 {int(d['vary_n95'][i][f])}"))):
             ax = fig.add_subplot(gs[f, col + 1])
             ax.scatter(pts[:, 0], pts[:, 1], s=0.4, c=COLORS[f], alpha=0.6, linewidths=0, rasterized=True)
             ax.set_xlim(lo[0] - pad[0], hi[0] + pad[0]), ax.set_ylim(lo[1] - pad[1], hi[1] + pad[1])
@@ -303,7 +319,7 @@ def draw(d, run, i, fig=None, label=None):
     # (d) vary-one n95, (e) vary-one R2
     for col, (key, title) in enumerate((("vary_n95", "(d) vary-one n95 per factor"), ("vary_r2", "(e) vary-one R² per factor (2 PCs)"))):
         ax = fig.add_subplot(right[2, col])
-        for f in range(5):
+        for f in range(nf):
             y = d[key][:, f]
             ax.plot(xs, y, color=COLORS[f], lw=0.6, alpha=0.25)
             ax.plot(xs[: i + 1], y[: i + 1], "-o", color=COLORS[f], ms=2.5, lw=1.4, label=f"$F_{f}$")
@@ -322,8 +338,12 @@ def draw(d, run, i, fig=None, label=None):
                   frameon=False, columnspacing=0.8, handlelength=1.6)
         ax.set_xscale("log"), ax.set_xlabel("Training step")
         ax.set_title(title, loc="left", fontsize=11)
-    fig.suptitle(f"{label or run}: {d['data']} data, eps = {float(d['eps']):g}", fontsize=13)
+    fig.suptitle(f"{label or run}: process {process_of(d)}, {d['data']} data, eps = {float(d['eps']):g}", fontsize=13)
     return fig
+
+
+def process_of(d):
+    return str(d["process"]) if "process" in d else "3Me2Bl"
 
 
 def render(run, label=None, gif=True):
@@ -376,7 +396,7 @@ def draw_grid(ds, i, fig, label):
     fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, orientation="horizontal")
     cax.axvline(step_x(steps)[i], color=THEORY, lw=2.5)
     cax.set_title("Training step (same scale in every panel)", fontsize=9)
-    fig.suptitle(f"CEV of the residual stream over training, {label}   step {steps[i]:,}\n"
+    fig.suptitle(f"CEV of the residual stream over training, process {process_of(ds[0])}, {label}   step {steps[i]:,}\n"
                  "dashed: exact ε-dependent factored (marginals, concatenated) and joint beliefs", fontsize=11, y=1 - 0.12 / H)
 
 
@@ -414,7 +434,7 @@ def render_grid(runs, gif=True):
 
 
 def run_label(path):
-    """The path below runs/, for titles."""
+    """The path below <process>/runs/, for titles."""
     parts = path.replace(os.sep, "/").split("/")
     return "/".join(parts[parts.index("runs") + 1:] if "runs" in parts else parts[-2:])
 
