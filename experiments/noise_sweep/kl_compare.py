@@ -20,9 +20,10 @@ References, all compared as next-token distributions on the noisy tokens the mod
              equally frequent
 
 Part 1 (no network): how far each reference is from the joint optimum, across eps (a fixed grid plus the runs' eps).
-Part 2: KL(model || reference) for every finished run of the sweep, at the summary checkpoints (analyze.summary_steps:
-1, 2, 5 x 10^k from step 1000, and the last), plus a network trained on pure noise if one is given with --control.
-Positions 1-7 (BOS excluded).
+Part 2: KL(model || reference) for every finished run of the sweep, at every saved checkpoint (81 per run for the 250k
+sweeps, from step 0; --steps for a subset), plus a network trained on pure noise if one is given with --control.
+Positions 1-7 (BOS excluded). bsg computes the same curves during training (every step to 50, then 40 per decade);
+here they come from the saved checkpoints afterwards.
 """
 
 import argparse
@@ -88,7 +89,7 @@ def part2(th, runs, control, n, steps=None):
 
         out[e] = {}
         have = A.checkpoint_steps(run)
-        for s in [s for s in steps if s in have] if steps else A.summary_steps(have):
+        for s in [s for s in steps if s in have] if steps else have:
             row = {}
             for who, r in (("model", run), ("noise_net", control if s in ctl_steps else None)):
                 if r:
@@ -162,15 +163,18 @@ def plot(path, title):
             continue
         e = eps[i]
         st = sorted(models[e], key=int)
+        x = [max(int(s), 0.5) for s in st]  # step 0 drawn at 0.5 on the log axis, as in geometry.py
         for k in keys:
-            line(cell, [int(s) for s in st], [models[e][s][f"model_{k}"] for s in st], k, markersize=4)
+            line(cell, x, [models[e][s][f"model_{k}"] for s in st], k, markersize=4, lw=1.6, markevery=0.08)
         cell.set(xscale="log", yscale="log", title=f"ε = {e}")
         if i % ncol == 0:
             cell.set_ylabel("KL(model ‖ reference)")
         if i >= len(eps) - ncol:
             cell.set_xlabel("training step")
             cell.xaxis.set_tick_params(labelbottom=True)
-    bottom.suptitle("(c) Over training, one panel per run (each panel has its own y-axis)", x=0.005, ha="left", fontsize=10, fontweight="bold")
+    n_ck = max(len(models[e]) for e in eps)
+    bottom.suptitle(f"(c) Over training, one panel per run, at {n_ck} checkpoints (step 0 drawn at 0.5; each panel has its own y-axis)",
+                    x=0.005, ha="left", fontsize=10, fontweight="bold")
     fig.suptitle(f"KL from the model's next-token prediction to each reference belief.  Eq. 33 data, {title}",
                  x=0.005, ha="left", fontweight="bold", fontsize=11)
     png = path[:-len(".json")] + ".png"
@@ -185,7 +189,7 @@ if __name__ == "__main__":
     ap.add_argument("--part1", action="store_true", help="only part 1 (no network): the references across eps")
     ap.add_argument("--eps", nargs="+", help="only these runs (default: every finished run except the control)")
     ap.add_argument("--control", help="run whose network was trained on pure noise (Eq. 33: eps = (V-1)/V); none by default")
-    ap.add_argument("--steps", type=int, nargs="+", help="checkpoints to compare (default: analyze.summary_steps)")
+    ap.add_argument("--steps", type=int, nargs="+", help="checkpoints to compare (default: every saved checkpoint)")
     ap.add_argument("--n", type=int, default=20000, help="sequences per eps")
     ap.add_argument("--plot", action="store_true", help="draw the figure from the saved results; no computation")
     ap.add_argument("--device", default=DEV)

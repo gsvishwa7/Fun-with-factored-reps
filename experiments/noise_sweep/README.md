@@ -67,7 +67,7 @@ without recomputing.
 
 | Script | Question | Output (in `<process>/`) |
 |---|---|---|
-| `kl_compare.py` | KL from the model to six references: joint, projected factored (ε-dependent), ADF, ε-independent factored, last token only (the exact prediction from the latest token alone, as bsg's `last_token`), uniform. `--process P --part1` computes only the references, with no network. | `results/kl_compare_<sweep>.json`, `.png` with `--plot`; `results/kl_references.json` |
+| `kl_compare.py` | KL from the model to six references, at every saved checkpoint from step 0: joint, projected factored (ε-dependent), ADF, ε-independent factored, last token only (the exact prediction from the latest token alone, as bsg's `last_token`), uniform. `--process P --part1` computes only the references, with no network. | `results/kl_compare_<sweep>.json`, `.png` with `--plot`; `results/kl_references.json` |
 | `belief_match.py` | Where the model sits between factored (0) and joint (1), measured along the joint-only correction, with a jackknife error. Includes a calibration self-test (`--process P --selftest`). | `results/belief_match_<sweep>.json`, `.png` with `--plot` |
 | `theory_gap.py` | How far apart the joint and projected-factored beliefs are, as a function of ε (`--process P`, no network). | `results/theory_gap.json`, `.png` with `--plot` |
 | `geometry.py` | How the belief is stored, over training, for one run: CEV and N95, linear probes onto the factor beliefs (Fig. 2a), and vary-one PCs, N95 and R² per factor (App. H.1.1). A figure and a GIF, like bsg's. `--grid` puts the CEV panels of all runs of a sweep side by side (Fig. 12 analogue). | `runs/<sweep>/eps_<ε>/geometry.npz`, `.png`, `.gif`; `runs/<sweep>/cev_grid.png`, `.gif` |

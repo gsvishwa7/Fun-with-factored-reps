@@ -37,7 +37,8 @@ N95 of the exact beliefs: factored 6, joint 17–18.
 
 - Position over training (ε ≥ 0.1): about 1 or above in the first ~2k steps, lowest (0.11–0.35) between 30k and 140k
   steps, then rising; still rising at 250k for ε ≥ 0.2. At ε = 0.02 it falls to about 0 by ~35k steps and stays there.
-- By KL(model ‖ ·), joint, proj and ADF are within 2% of each other up to 50k steps at every ε (to the end at ε ≤ 0.1).
+- By KL(model ‖ ·) (all 81 checkpoints): uniform is the closest reference until 70–2,000 steps (later at higher ε), then
+  last token for one to three checkpoints. Joint, proj and ADF are within 2% of each other up to 50k steps at every ε.
 - N95 reaches 7 between 2k and 16k steps and stays there. Linear probes: R² ≥ 0.997 for every factor at every ε.
   Vary-one, 2 PCs: R² 0.93–0.98 at ε ≤ 0.6, 0.74–0.94 at ε = 0.7–0.75.
 - `belief_match.py` also reads factored predictors with short memory as partly joint (`../belief_metrics.pdf`, metric A).
