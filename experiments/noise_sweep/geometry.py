@@ -47,6 +47,14 @@ N_CONF, N_REP = 10, 200
 N_PLOT = 3000
 RIDGE = 1e-8
 COLORS = ["#2c0594", "#8b0aa5", "#db5c68", "#f48849", "#f0c929"]
+
+
+def factor_colours(nf):
+    """COLORS for up to 5 factors; for more (4Me3Bl), nf evenly spaced colours of the same colormap (plasma)."""
+    if nf <= len(COLORS):
+        return COLORS
+    from matplotlib import cm, colors
+    return [colors.to_hex(c) for c in cm.plasma(np.linspace(0.05, 0.9, nf))]
 THEORY = "#d1495b"
 OLD_TYPES = ["hmm"] * 3 + ["ghmm"] * 2  # geometry.npz files written before the process was saved in them are 3Me2Bl
 OUT_NPZ, OUT_PNG, OUT_GIF = "geometry.npz", "geometry.png", "geometry.gif"
@@ -265,11 +273,12 @@ def draw(d, run, i, fig=None, label=None):
 
     steps = d["steps"]
     xs = step_x(steps)
-    if fig is None:
-        fig = plt.figure(figsize=(17, 10))
-    fig.clf()
     types = types_of(d)
     nf = len(types)
+    colours = factor_colours(nf)
+    if fig is None:
+        fig = plt.figure(figsize=(17, 2 * max(5, nf)))  # 10 inches high for up to 5 factor rows
+    fig.clf()
     gs = fig.add_gridspec(nf, 6, width_ratios=[0.25, 1, 1, 1, 0.12, 4.2], hspace=0.35, wspace=0.08, left=0.02, right=0.98, top=0.9, bottom=0.07)
     true = d["true_plot"]
     for f in range(nf):  # every factor's belief is a 3-vector (Mess3 and Bloch Walk alike), so factor f is columns 3f..3f+2
@@ -283,7 +292,7 @@ def draw(d, run, i, fig=None, label=None):
                 (xy(d["probe_pred"][i][:, 3 * f:3 * f + 3], types[f]), f"held-out R² {d['probe_r2'][i][f]:.3f}"),
                 (xy(d["vary_pred"][i][f], types[f]), f"R² {d['vary_r2'][i][f]:.3f}, vary-one n95 {int(d['vary_n95'][i][f])}"))):
             ax = fig.add_subplot(gs[f, col + 1])
-            ax.scatter(pts[:, 0], pts[:, 1], s=0.4, c=COLORS[f], alpha=0.6, linewidths=0, rasterized=True)
+            ax.scatter(pts[:, 0], pts[:, 1], s=0.4, c=colours[f], alpha=0.6, linewidths=0, rasterized=True)
             ax.set_xlim(lo[0] - pad[0], hi[0] + pad[0]), ax.set_ylim(lo[1] - pad[1], hi[1] + pad[1])
             ax.set_aspect("equal"), ax.axis("off")
             if note:
@@ -321,10 +330,10 @@ def draw(d, run, i, fig=None, label=None):
         ax = fig.add_subplot(right[2, col])
         for f in range(nf):
             y = d[key][:, f]
-            ax.plot(xs, y, color=COLORS[f], lw=0.6, alpha=0.25)
-            ax.plot(xs[: i + 1], y[: i + 1], "-o", color=COLORS[f], ms=2.5, lw=1.4, label=f"$F_{f}$")
+            ax.plot(xs, y, color=colours[f], lw=0.6, alpha=0.25)
+            ax.plot(xs[: i + 1], y[: i + 1], "-o", color=colours[f], ms=2.5, lw=1.4, label=f"$F_{f}$")
             if key == "vary_n95":
-                ax.plot(xs[: i + 1], d["vary_within"][: i + 1, f], "--", color=COLORS[f], lw=1)
+                ax.plot(xs[: i + 1], d["vary_within"][: i + 1, f], "--", color=colours[f], lw=1)
         if key == "vary_n95":
             ax.set_yscale("log"), ax.set_yticks([1, 2, 5, 10, 20, 50, 100], ["1", "2", "5", "10", "20", "50", "100"])
             ax.axhline(np.median(d["theory_vary_factored_n95"]), ls="--", color=THEORY, lw=1.1)

@@ -16,8 +16,8 @@ References, all compared as next-token distributions on the noisy tokens the mod
              Its prediction is passed through the Eq. 33 channel (analyze.channel).
   last_token exact prediction from the latest token alone: the initial (stationary) belief updated on that one token
              with the Eq. 33 update, as bsg's `last_token` reference (a joint belief, with no memory of earlier tokens)
-  uniform    1 / V for every token (V = 432 for 3Me2Bl, 27 for 3Me); here also bsg's `unigram`, since every token is
-             equally frequent
+  uniform    1 / V for every token (V = 432 for 3Me2Bl, 27 for 3Me, 5,184 for 4Me3Bl); here also bsg's `unigram`,
+             since every token is equally frequent
 
 Part 1 (no network): how far each reference is from the joint optimum, across eps (a fixed grid plus the runs' eps).
 Part 2: KL(model || reference) for every finished run of the sweep, at every saved checkpoint (81 per run for the 250k
@@ -57,13 +57,29 @@ def kl(p, q):
     return float(A.kl(p, q).mean())
 
 
+CHUNK = 10 ** 8  # at most this many entries in one [sequences, 7, V] tensor (0.8 GB in float64)
+
+
+def chunks(n, nv):
+    """Sequence ranges [a, b) small enough for CHUNK. One chunk for 3Me and 3Me2Bl (20,000 x 7 x 432 < 10^8), so their
+    results are computed exactly as before; about 8 for 4Me3Bl (V = 5,184). A mean over chunks weighs each by its size."""
+    size = max(1, min(n, CHUNK // (7 * nv)))
+    return [(a, min(a + size, n)) for a in range(0, n, size)]
+
+
 def part1(th, eps_list, n):
     out = {}
+    keys = ("proj", "adf", "naive", "last_token", "uniform")
     for eps in eps_list:
         gen = torch.Generator(device=DEV).manual_seed(3)
-        R = references(th, th.sample("eq33", n, 7, eps, gen), eps)
-        assert all(torch.isfinite(v).all() for v in R.values())
-        r = out[str(eps)] = {f"kl_joint_{k}": kl(R["joint"], R[k]) for k in ("proj", "adf", "naive", "last_token", "uniform")}
+        x = th.sample("eq33", n, 7, eps, gen)
+        r = out[str(eps)] = {f"kl_joint_{k}": 0.0 for k in keys}
+        for a, b in chunks(n, th.NV):
+            R = references(th, x[a:b], eps)
+            assert all(torch.isfinite(v).all() for v in R.values())
+            for k in keys:
+                r[f"kl_joint_{k}"] += (b - a) / n * kl(R["joint"], R[k])
+            del R
         print(f"eps={eps:<5} KL(joint||proj)={r['kl_joint_proj']:.2e}  KL(joint||adf)={r['kl_joint_adf']:.2e}  "
               f"KL(joint||naive)={r['kl_joint_naive']:.2e}  KL(joint||last_token)={r['kl_joint_last_token']:.2e}  "
               f"KL(joint||uniform)={r['kl_joint_uniform']:.2e}", flush=True)
@@ -78,10 +94,8 @@ def part2(th, runs, control, n, steps=None):
         eps = float(e)
         gen = torch.Generator(device=DEV).manual_seed(11)
         x = th.sample("eq33", n, 7, eps, gen)
-        R = references(th, x, eps)
-        inp = torch.cat([torch.full((n, 1), th.NV, device=DEV), x], 1)  # BOS = token NV
 
-        def pred(r, s):
+        def pred(r, s, inp):
             model.load_state_dict(torch.load(os.path.join(r, "checkpoints", str(s), "model.pt"), map_location=DEV, weights_only=True))
             with torch.no_grad():
                 p = torch.cat([model(c)[:, 1:].double().softmax(-1)[..., :th.NV] for c in inp.split(2000)])
@@ -89,13 +103,21 @@ def part2(th, runs, control, n, steps=None):
 
         out[e] = {}
         have = A.checkpoint_steps(run)
-        for s in [s for s in steps if s in have] if steps else have:
-            row = {}
-            for who, r in (("model", run), ("noise_net", control if s in ctl_steps else None)):
-                if r:
-                    pm = pred(r, s)
-                    row.update({f"{who}_{k}": kl(pm, R[k]) for k in R})
-            out[e][str(s)] = row
+        todo = [s for s in steps if s in have] if steps else have
+        for a, b in chunks(n, th.NV):  # the references once per chunk, then every checkpoint on that chunk
+            R = references(th, x[a:b], eps)
+            inp = torch.cat([torch.full((b - a, 1), th.NV, device=DEV), x[a:b]], 1)  # BOS = token NV
+            for s in todo:
+                row = out[e].setdefault(str(s), {})
+                for who, r in (("model", run), ("noise_net", control if s in ctl_steps else None)):
+                    if r:
+                        pm = pred(r, s, inp)
+                        for k in R:
+                            row[f"{who}_{k}"] = row.get(f"{who}_{k}", 0.0) + (b - a) / n * kl(pm, R[k])
+                        del pm
+            del R
+        for s in todo:
+            row = out[e][str(s)]
             ctl = f" | noise net: uniform={row['noise_net_uniform']:.2e}" if "noise_net_uniform" in row else ""
             print(f"eps={e} step={s:6d}  KL(model||·): joint={row['model_joint']:.2e} proj={row['model_proj']:.2e} adf={row['model_adf']:.2e} "
                   f"naive={row['model_naive']:.2e} last_token={row['model_last_token']:.2e} uniform={row['model_uniform']:.2e}{ctl}",
@@ -109,14 +131,16 @@ STYLE = {
     "proj": ("proj: product of the joint's marginals", "#f47230", "s", "-"),
     "adf": ("ADF: re-factorized after every token", "#00b894", "^", "-"),
     "naive": ("ε-independent factored", "#f2a600", "D", "-"),
-    "last_token": ("last token only (exact)", "#ee7fac", "v", "-"),
-    "uniform": ("uniform", "#8c8c8c", None, "--"),
+    "last_token": ("last-token predictor (exact; bsg's last_token)", "#ee7fac", "v", "-"),
+    "uniform": ("uniform", "#8c8c8c", "P", "-"),
 }
 
 
 def plot(path, title):
     """(a) each reference's distance from the joint optimum across eps; (b) the model's distance to each reference at the
-    last checkpoint; (c) one panel per run: the model's distance to each reference over training."""
+    last checkpoint; (c) one panel per run: the model's distance to each reference over training (solid), and each
+    reference's distance from the optimum, KL(joint || reference), where the solid curve ends if the model is optimal
+    (dashed)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -134,8 +158,10 @@ def plot(path, title):
         label, c, m, ls = STYLE[k]
         ax.plot(x, y, color=c, marker=m, ls=ls, label=label, markeredgecolor="white", markeredgewidth=0.8, **kw)
 
-    fig = plt.figure(figsize=(16, 11), layout="constrained")
-    top, bottom = fig.subfigures(2, 1, height_ratios=[1, 1.9], hspace=0.04)
+    ncol = min(5, max(3, len(eps)))  # 5 columns for a 9-run sweep, 3 for a 2-run one
+    nrow = -(-(len(eps) + 1) // ncol)  # one spare cell
+    fig = plt.figure(figsize=(16, 3.8 + 3.6 * nrow), layout="constrained")  # 16 x 11 for two rows
+    top, bottom = fig.subfigures(2, 1, height_ratios=[3.8, 3.6 * nrow], hspace=0.04)
     a, b = top.subplots(1, 2)
 
     ge = [e for e in sorted(refs, key=float) if 0 < float(e) < 1]  # at eps = 0 all but uniform are exactly the joint
@@ -152,11 +178,14 @@ def plot(path, title):
     steps = sorted({int(s) for s in last})
     b.set(yscale="log", xlim=(0, 0.8), xlabel="ε (one trained run each)", ylabel="KL(model ‖ reference)  (nats per token)",
           title=f"(b) The model at the last checkpoint (step {', '.join(f'{s:,}' for s in steps)})")
-    top.legend(*b.get_legend_handles_labels(), loc="outside right center", frameon=False, fontsize=9)
+    from matplotlib.lines import Line2D
+    handles, labels = b.get_legend_handles_labels()
+    handles.append(Line2D([], [], color=MUTED, ls="--", lw=1.2))
+    labels.append("dashed, in (c): KL(joint ‖ reference),\nthe value each solid curve reaches\nif the model becomes the optimum")
+    top.legend(handles, labels, loc="outside right center", frameon=False, fontsize=9)
 
-    ncol = 5
-    nrow = -(-(len(eps) + 1) // ncol)  # one cell for the legend
     ax = bottom.subplots(nrow, ncol, squeeze=False, sharex=True)
+    ref_at = {float(e): v for e, v in refs.items()}  # part 1 includes every run's eps
     for i, cell in enumerate(ax.flat):
         if i >= len(eps):
             cell.axis("off")
@@ -165,7 +194,9 @@ def plot(path, title):
         st = sorted(models[e], key=int)
         x = [max(int(s), 0.5) for s in st]  # step 0 drawn at 0.5 on the log axis, as in geometry.py
         for k in keys:
-            line(cell, x, [models[e][s][f"model_{k}"] for s in st], k, markersize=4, lw=1.6, markevery=0.08)
+            cell.plot(x, [models[e][s][f"model_{k}"] for s in st], color=STYLE[k][1], lw=1.6)
+            if k != "joint" and f"kl_joint_{k}" in ref_at.get(float(e), {}):  # KL(joint || joint) = 0: no line
+                cell.axhline(ref_at[float(e)][f"kl_joint_{k}"], color=STYLE[k][1], ls="--", lw=1.1)
         cell.set(xscale="log", yscale="log", title=f"ε = {e}")
         if i % ncol == 0:
             cell.set_ylabel("KL(model ‖ reference)")
@@ -173,7 +204,8 @@ def plot(path, title):
             cell.set_xlabel("training step")
             cell.xaxis.set_tick_params(labelbottom=True)
     n_ck = max(len(models[e]) for e in eps)
-    bottom.suptitle(f"(c) Over training, one panel per run, at {n_ck} checkpoints (step 0 drawn at 0.5; each panel has its own y-axis)",
+    bottom.suptitle(f"(c) Over training, one panel per run: KL(model ‖ reference) at all {n_ck} saved checkpoints (solid; step 0 "
+                    f"drawn at 0.5) and KL(joint ‖ reference) (dashed). Each panel has its own y-axis",
                     x=0.005, ha="left", fontsize=10, fontweight="bold")
     fig.suptitle(f"KL from the model's next-token prediction to each reference belief.  Eq. 33 data, {title}",
                  x=0.005, ha="left", fontweight="bold", fontsize=11)

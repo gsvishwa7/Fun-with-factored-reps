@@ -1,7 +1,8 @@
 """Shared library for the noise-sweep analyses (imported by sweep, kl_compare, belief_match, theory_gap and geometry).
 
   PROCESSES       the factor specs this folder trains on, by name ("3Me2Bl": the paper's three Mess3 and two Bloch Walk
-                  factors; "3Me": the three Mess3 factors alone), in the format of the repo's generative_process configs
+                  factors; "3Me": the three Mess3 factors alone; "4Me3Bl": four Mess3 and three Bloch Walk factors, same
+                  parameters), in the format of the repo's generative_process configs
   channel, blur   the token channel: Eq. 33 exactly (eq33 data) or the published blur matrix (repo data)
   Theory          one process's operators and the exact filters: sampling, joint posterior, its marginals, ADF,
                   noise-aware local trackers, and the next-token predictions of each
@@ -32,7 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # The factors of experiments/training/configs/generative_process/3mess3_2tom_quantum.yaml
 MESS3 = {"component_type": "hmm", "variants": [{"process_name": "mess3", "process_params": {"x": 0.15, "a": 0.6}}]}
 BLOCH = {"component_type": "ghmm", "variants": [{"process_name": "tom_quantum", "process_params": {"alpha": 1.0, "beta": 3.0}}]}
-PROCESSES = {"3Me2Bl": [MESS3] * 3 + [BLOCH] * 2, "3Me": [MESS3] * 3}
+PROCESSES = {"3Me2Bl": [MESS3] * 3 + [BLOCH] * 2, "3Me": [MESS3] * 3, "4Me3Bl": [MESS3] * 4 + [BLOCH] * 3}
 SHORT = {"mess3": "Me", "tom_quantum": "Bl"}
 
 

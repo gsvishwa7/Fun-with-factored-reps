@@ -24,6 +24,7 @@ findings) lives in a subfolder named after its factors, with its own README:
 |---|---|---|---|
 | [`3Me2Bl/`](3Me2Bl/) | the paper's process: three Mess3 (x = 0.15, a = 0.6) and two Bloch Walks (α = 1, β = 3) | 432 | 250k-step sweep done, analysed |
 | [`3Me/`](3Me/) | the same three Mess3 factors alone | 27 | 250k-step sweep done, analysed |
+| [`4Me3Bl/`](4Me3Bl/) | four Mess3 and three Bloch Walks, same parameters | 5,184 | 500k-step runs at ε = 0.02, 0.5 training |
 
 The factor specs are `analyze.PROCESSES`. Each run saves the spec it was trained on in its Hydra config
 (`.hydra/config.yaml`), and the analyses read it from there (`analyze.Theory.of_runs`), so they work for either process.

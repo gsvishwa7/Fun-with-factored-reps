@@ -5,12 +5,13 @@
     python sweep.py --process 3Me --eps 0.5 --steps 2000 --out <dir> --parallel 1    # e.g. a short test
     python sweep.py --process 3Me2Bl --data repo ...   # the published code's channel instead of Eq. 33
 
---process picks the factors (analyze.PROCESSES): 3Me2Bl, the paper's three Mess3 and two Bloch Walk factors, or 3Me, the
-three Mess3 factors alone. Run with the repo's .venv python. Each run is the unmodified experiments/training/run.py
-(config repro_noise_eps_0.5: the paper's model and training code, including its windowed-plateau LR scheduler unless
---constant-lr), started through launch.py, with the factor spec overridden on the command line (so the run's saved
-config holds the spec it was trained on, which the analyses read), on eq33 data (Eq. 33 exactly, see eq33.py) or repo
-data (the published FactoredGenerativeProcess). The vocabulary (432 or 27 tokens, plus BOS) follows from the spec.
+--process picks the factors (analyze.PROCESSES): 3Me2Bl, the paper's three Mess3 and two Bloch Walk factors; 3Me, the
+three Mess3 factors alone; or 4Me3Bl, four Mess3 and three Bloch Walk factors. Run with the repo's .venv python.
+Each run is the unmodified experiments/training/run.py (config repro_noise_eps_0.5: the paper's model and training code,
+including its windowed-plateau LR scheduler unless --constant-lr), started through launch.py, with the factor spec
+overridden on the command line (so the run's saved config holds the spec it was trained on, which the analyses read), on
+eq33 data (Eq. 33 exactly, see eq33.py) or repo data (the published FactoredGenerativeProcess). The vocabulary (432, 27
+or 5184 tokens, plus BOS) follows from the spec.
 Output (default <process>/runs/<data>_<steps>_b<batch>, e.g. 3Me/runs/eq33_250k_b5000):
 <out>/eps_<e>/checkpoints/<step>/model.pt, train.log, and DONE when the last checkpoint exists. A half-finished run is
 moved aside, not deleted, and restarted from step 0.
