@@ -16,7 +16,7 @@ with `git add -f`.
 
 | File | From |
 |---|---|
-| `kl_compare_eq33_250k_b5000.json`, `.png` | `python kl_compare.py --runs 3Me/runs/eq33_250k_b5000 [--plot]` |
+| `kl_compare_3Me_250k_b5000.json`, `.png` | `python kl_compare.py --runs 3Me/runs/eq33_250k_b5000 [--plot]` |
 | `belief_match_eq33_250k_b5000.json`, `.png` | `python belief_match.py --runs 3Me/runs/eq33_250k_b5000 [--plot]` |
 | `kl_references.json` | `python kl_compare.py --process 3Me --part1` |
 | `theory_gap.json`, `.png` | `python theory_gap.py --process 3Me [--plot]` |

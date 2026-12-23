@@ -15,7 +15,7 @@ batch 5,000, two runs at a time, 81 checkpoints per run. On an RTX 5080 a pair t
 
 | File | From |
 |---|---|
-| `kl_compare_eq33_250k_b5000.json`, `.png` | `python kl_compare.py --runs 3Me2Bl/runs/eq33_250k_b5000 [--plot]` |
+| `kl_compare_3Me2Bl_250k_b5000.json`, `.png` | `python kl_compare.py --runs 3Me2Bl/runs/eq33_250k_b5000 [--plot]` |
 | `belief_match_eq33_250k_b5000.json`, `.png` | `python belief_match.py --runs 3Me2Bl/runs/eq33_250k_b5000 [--plot]` |
 | `theory_gap.json`, `.png` | `python theory_gap.py --process 3Me2Bl [--plot]` |
 | `runs/eq33_250k_b5000/eps_<ε>/geometry.*`, `runs/eq33_250k_b5000/cev_grid.*` | `python geometry.py 3Me2Bl/runs/eq33_250k_b5000/eps_* [--grid]` |

@@ -1,6 +1,6 @@
 """Plain KL comparison of the model's prediction with six reference beliefs (Eq. 33 data).
 
-    python kl_compare.py --runs 3Me2Bl/runs/eq33_250k_b5000          # -> 3Me2Bl/results/kl_compare_eq33_250k_b5000.json
+    python kl_compare.py --runs 3Me2Bl/runs/eq33_250k_b5000          # -> 3Me2Bl/results/kl_compare_3Me2Bl_250k_b5000.json
     python kl_compare.py --runs 3Me2Bl/runs/eq33_250k_b5000 --plot   # figure (.png next to the .json) from saved results
     python kl_compare.py --process 3Me --part1                       # only part 1 (no network) -> 3Me/results/kl_references.json
 
@@ -15,15 +15,14 @@ References, all compared as next-token distributions on the noisy tokens the mod
              using the noise-free operators, as if no token were ever corrupted (the repo's update rule).
              Its prediction is passed through the Eq. 33 channel (analyze.channel).
   last_token exact prediction from the latest token alone: the initial (stationary) belief updated on that one token
-             with the Eq. 33 update, as bsg's `last_token` reference (a joint belief, with no memory of earlier tokens)
-  uniform    1 / V for every token (V = 432 for 3Me2Bl, 27 for 3Me, 5,184 for 4Me3Bl); here also bsg's `unigram`,
-             since every token is equally frequent
+             with the Eq. 33 update (a joint belief, with no memory of earlier tokens)
+  uniform    1 / V for every token (V = 432 for 3Me2Bl, 27 for 3Me, 5,184 for 4Me3Bl); also the unigram
+             distribution, since every token is equally frequent
 
 Part 1 (no network): how far each reference is from the joint optimum, across eps (a fixed grid plus the runs' eps).
 Part 2: KL(model || reference) for every finished run of the sweep, at every saved checkpoint (81 per run for the 250k
 sweeps, from step 0; --steps for a subset), plus a network trained on pure noise if one is given with --control.
-Positions 1-7 (BOS excluded). bsg computes the same curves during training (every step to 50, then 40 per decade);
-here they come from the saved checkpoints afterwards.
+Positions 1-7 (BOS excluded), computed from the saved checkpoints after training.
 """
 
 import argparse
@@ -131,7 +130,7 @@ STYLE = {
     "proj": ("proj: product of the joint's marginals", "#f47230", "s", "-"),
     "adf": ("ADF: re-factorized after every token", "#00b894", "^", "-"),
     "naive": ("ε-independent factored", "#f2a600", "D", "-"),
-    "last_token": ("last-token predictor (exact; bsg's last_token)", "#ee7fac", "v", "-"),
+    "last_token": ("last-token predictor (exact)", "#ee7fac", "v", "-"),
     "uniform": ("uniform", "#8c8c8c", "P", "-"),
 }
 
@@ -207,7 +206,7 @@ def plot(path, title):
     bottom.suptitle(f"(c) Over training, one panel per run: KL(model ‖ reference) at all {n_ck} saved checkpoints (solid; step 0 "
                     f"drawn at 0.5) and KL(joint ‖ reference) (dashed). Each panel has its own y-axis",
                     x=0.005, ha="left", fontsize=10, fontweight="bold")
-    fig.suptitle(f"KL from the model's next-token prediction to each reference belief.  Eq. 33 data, {title}",
+    fig.suptitle(f"KL from the model's next-token prediction to each reference belief.  {title}",
                  x=0.005, ha="left", fontweight="bold", fontsize=11)
     png = path[:-len(".json")] + ".png"
     fig.savefig(png, dpi=150)
@@ -240,9 +239,11 @@ if __name__ == "__main__":
     if not args.runs:
         ap.error("--runs is required")
     name = os.path.basename(os.path.normpath(args.runs))
-    out = os.path.join(A.results_dir(args.runs), f"kl_compare_{name}.json")
+    short = name.split("_", 1)[1] if name.startswith("eq33_") else name  # e.g. 250k_b5000
+    proc = os.path.basename(os.path.dirname(os.path.dirname(os.path.abspath(args.runs))))  # <process>/runs/<sweep>
+    out = os.path.join(A.results_dir(args.runs), f"kl_compare_{proc}_{short}.json")
     if args.plot:
-        plot(out, A.process_name(A.sweep_spec(args.runs)) + f"/runs/{name}")
+        plot(out, f"{proc}, {short}")
         raise SystemExit
     runs = A.finished_runs(args.runs)
     control = args.control
